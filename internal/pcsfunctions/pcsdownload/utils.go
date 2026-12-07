@@ -97,7 +97,12 @@ func FileExistWithError(path string) (bool, error) {
 
 // FixHTTPLinkURL 通过配置, 确定链接使用的协议(http,https)
 func FixHTTPLinkURL(linkURL *url.URL) {
-	if pcsconfig.Config.EnableHTTPS {
+	FixHTTPLinkURLWithHTTPS(linkURL, pcsconfig.Config.EnableHTTPS)
+}
+
+// FixHTTPLinkURLWithHTTPS upgrades an http download link to https when enabled.
+func FixHTTPLinkURLWithHTTPS(linkURL *url.URL, enableHTTPS bool) {
+	if enableHTTPS {
 		if linkURL.Scheme == "http" {
 			linkURL.Scheme = "https"
 		}

@@ -49,7 +49,8 @@ type transferProgress struct {
 	Reset             bool
 	CheckpointFailed  bool
 	ProtocolFailed    bool
-	DownloadStopped   bool `json:",omitempty"`
+	DownloadStopped   bool   `json:",omitempty"`
+	Error             string `json:",omitempty"`
 }
 
 func reportProgress(ctx context.Context, v transferProgress) {
@@ -225,7 +226,7 @@ func (s *progressState) update(path string, v transferProgress) {
 	if !ok {
 		return
 	}
-	if !v.Reset && (v.CheckpointFailed || v.ProtocolFailed || v.DownloadStopped || v.Done == 0 && (v.ETag != "" || v.Modified != "" || f.Reconnecting)) {
+	if !v.Reset && (v.CheckpointFailed || v.ProtocolFailed || v.DownloadStopped || v.Error != "" || v.Done == 0 && (v.ETag != "" || v.Modified != "" || f.Reconnecting)) {
 		return
 	}
 	f.Reconnecting = false

@@ -13,8 +13,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs"
 	"github.com/qjfoidnh/BaiduPCS-Go/internal/pcsconfig"
@@ -107,6 +109,9 @@ func executeWorkerCommand(ctx context.Context, cmd *exec.Cmd, kind string, uid u
 		if output.reset {
 			return errResumeIdentity
 		}
+		if output.lastError != "" {
+			return fmt.Errorf("%s transfer failed (account %d); source retained: %s (%w)", kind, uid, output.lastError, err)
+		}
 		return fmt.Errorf("%s transfer failed (account %d); source retained: %w", kind, uid, err)
 	}
 	// An EOF-tail progress callback can cancel after Cmd.Run has returned.
@@ -166,6 +171,11 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 	defer func() { os.Stdout = progressOut; quiet.Close() }()
 	reporter := newWorkerReporter(progressOut, cancel)
 	defer func() {
+		if err != nil && ctx.Err() == nil && reporter.Err() == nil {
+			if msg := sanitizeWorkerError(err); msg != "" {
+				reporter.Report(transferProgress{Error: msg})
+			}
+		}
 		if reportErr := reporter.Err(); reportErr != nil {
 			err = errors.Join(err, fmt.Errorf("worker progress report: %w", reportErr))
 		}
@@ -181,6 +191,10 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 	cfg.MaxDownloadRate = rate
 	executor := &taskframework.TaskExecutor{IsFailedDeque: true}
 	executor.SetParallel(1)
+	var (
+		uploadUnit   *pcsupload.UploadTaskUnit
+		downloadUnit *pcsdownload.DownloadTaskUnit
+	)
 	if kind == "upload" {
 		if err := safeParents(args[2]); err != nil {
 			return err
@@ -213,11 +227,12 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 		defer db.Close()
 		statistic := &pcsupload.UploadStatistic{}
 		statistic.StartTimer()
-		executor.Append(&pcsupload.UploadTaskUnit{Context: ctx, Progress: onProgress, OnTransferError: func(err error) {
+		uploadUnit = &pcsupload.UploadTaskUnit{Context: ctx, Config: cfg, Progress: onProgress, OnTransferError: func(err error) {
 			if errors.Is(err, pcsupload.ErrCheckpointSave) {
 				report(transferProgress{CheckpointFailed: true})
 			}
-		}, IgnoreCachedMatch: true, LocalFileChecksum: checksum.NewLocalFileChecksum(args[2], int(baidupcs.SliceMD5Size)), SavePath: args[3], PCS: pcs, UploadingDatabase: db, Parallel: 1, PrintFormat: pcsupload.DefaultPrintFormat, UploadStatistic: statistic, Policy: baidupcs.OverWritePolicy}, 0)
+		}, IgnoreCachedMatch: true, LocalFileChecksum: checksum.NewLocalFileChecksum(args[2], int(baidupcs.SliceMD5Size)), SavePath: args[3], PCS: pcs, UploadingDatabase: db, Parallel: 1, PrintFormat: pcsupload.DefaultPrintFormat, UploadStatistic: statistic, Policy: baidupcs.OverWritePolicy}
+		executor.Append(uploadUnit, 0)
 	} else if kind == "download" || kind == "probe" {
 		if kind == "download" {
 			if err := validateWorkerDownloadTarget(ctx, args[3]); err != nil {
@@ -243,7 +258,7 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 		statistic := &pcsdownload.DownloadStatistic{}
 		statistic.StartTimer()
 		dlCfg := &downloader.Config{Mode: transfer.RangeGenMode_BlockSize, MaxParallel: settings.Threads, CacheSize: cfg.CacheSize, BlockSize: baidupcs.InitRangeSize, MaxRate: rate, InstanceStateStorageFormat: downloader.InstanceStateStorageFormatProto3, TryHTTP: !cfg.EnableHTTPS}
-		executor.Append(&pcsdownload.DownloadTaskUnit{ProbeOnly: kind == "probe", Context: ctx, Progress: onProgress, ExpectedETag: settings.ETag, ExpectedModified: settings.Modified, OnProbe: func(etag, modified string) {
+		downloadUnit = &pcsdownload.DownloadTaskUnit{ProbeOnly: kind == "probe", Context: ctx, Config: cfg, Progress: onProgress, ExpectedETag: settings.ETag, ExpectedModified: settings.Modified, OnProbe: func(etag, modified string) {
 			report(transferProgress{Total: info.Size, ETag: etag, Modified: modified})
 		}, OnTransferError: func(err error) {
 			if errors.Is(err, downloader.ErrCheckpointSave) {
@@ -252,7 +267,8 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 			if errors.Is(err, downloader.ErrRemoteChanged) || errors.Is(err, downloader.ErrResumeFileMismatch) || errors.Is(err, downloader.ErrResumeSizeMismatch) {
 				report(transferProgress{Reset: true})
 			}
-		}, Cfg: dlCfg, PCS: pcs, ParentTaskExecutor: executor, DownloadStatistic: statistic, PrintFormat: pcsdownload.DefaultPrintFormat, IsOverwrite: true, NoCheck: true, ModifyMTime: true, DownloadMode: pcsdownload.DownloadModeLocate, PcsPath: args[2], SavePath: args[3], FileInfo: info}, 0)
+		}, Cfg: dlCfg, PCS: pcs, ParentTaskExecutor: executor, DownloadStatistic: statistic, PrintFormat: pcsdownload.DefaultPrintFormat, IsOverwrite: true, NoCheck: true, ModifyMTime: true, DownloadMode: pcsdownload.DownloadModeLocate, PcsPath: args[2], SavePath: args[3], FileInfo: info}
+		executor.Append(downloadUnit, 0)
 	} else {
 		return errors.New("unknown transfer kind")
 	}
@@ -264,9 +280,101 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 		return ctx.Err()
 	}
 	if executor.FailedDeque().Size() != 0 {
+		if downloadUnit != nil {
+			if failed := downloadUnit.LastFailedResult(); failed != nil {
+				return taskUnitError(failed)
+			}
+		}
+		if uploadUnit != nil {
+			if failed := uploadUnit.LastFailedResult(); failed != nil {
+				return taskUnitError(failed)
+			}
+		}
 		return errors.New("transfer failed")
 	}
 	return nil
+}
+
+func taskUnitError(res *taskframework.TaskUnitRunResult) error {
+	if res == nil {
+		return errors.New("transfer failed")
+	}
+	switch {
+	case res.ResultMessage != "" && res.Err != nil:
+		return fmt.Errorf("%s: %w", res.ResultMessage, res.Err)
+	case res.Err != nil:
+		return res.Err
+	case res.ResultMessage != "":
+		return errors.New(res.ResultMessage)
+	default:
+		return errors.New("transfer failed")
+	}
+}
+
+const maxWorkerErrorBytes = 512
+
+// sanitizeWorkerError strips URL query parameters (which may carry signed tokens
+// or cookies), collapses control characters, and bounds the error string for
+// transport over the worker protocol.
+func sanitizeWorkerError(err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := stripURLQueries(err.Error())
+	var b strings.Builder
+	b.Grow(min(len(raw), maxWorkerErrorBytes))
+	prevSpace := true
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !prevSpace {
+				if b.Len()+1 > maxWorkerErrorBytes {
+					break
+				}
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		size := len(string(r))
+		if b.Len()+size > maxWorkerErrorBytes {
+			break
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func stripURLQueries(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "://")
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		start := i + idx + 3
+		q := -1
+		end := start
+		for end < len(s) {
+			ch := s[end]
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '>' {
+				break
+			}
+			if ch == '?' && q < 0 {
+				q = end
+			}
+			end++
+		}
+		if q >= 0 {
+			b.WriteString(s[i:q])
+			b.WriteString("?<redacted>")
+		} else {
+			b.WriteString(s[i:end])
+		}
+		i = end
+	}
+	return b.String()
 }
 
 func validateWorkerDownloadTarget(ctx context.Context, target string) error {

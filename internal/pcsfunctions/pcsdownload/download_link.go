@@ -12,12 +12,19 @@ func GetLocateDownloadLinks(pcs *baidupcs.BaiduPCS, pcspath string) (dlinks []*u
 }
 
 func GetLocateDownloadLinksWithContext(ctx context.Context, pcs *baidupcs.BaiduPCS, pcspath string) (dlinks []*url.URL, err error) {
+	return GetLocateDownloadLinksWithConfig(ctx, pcs, pcspath, pcsconfig.Config)
+}
+
+func GetLocateDownloadLinksWithConfig(ctx context.Context, pcs *baidupcs.BaiduPCS, pcspath string, cfg *pcsconfig.PCSConfig) (dlinks []*url.URL, err error) {
+	if cfg == nil {
+		cfg = pcsconfig.Config
+	}
 	dInfo, pcsError := pcs.LocateDownloadWithContext(ctx, pcspath)
 	if pcsError != nil {
 		return nil, pcsError
 	}
 
-	us := dInfo.URLStrings(pcsconfig.Config.EnableHTTPS)
+	us := dInfo.URLStrings(cfg.EnableHTTPS)
 	if len(us) == 0 {
 		return nil, ErrDlinkNotFound
 	}

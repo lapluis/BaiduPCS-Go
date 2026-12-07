@@ -21,6 +21,7 @@ type workerOutput struct {
 	discarding               bool
 	reset, checkpointFailed  bool
 	downloadStopped          bool
+	lastError                string
 	callbackErr, protocolErr error
 	stop                     func()
 }
@@ -73,8 +74,14 @@ func (w *workerOutput) parseLine(line []byte, final bool) {
 	if v.ProtocolFailed {
 		w.failProtocol("worker rejected an outgoing frame")
 	}
+	if v.Error != "" {
+		w.lastError = v.Error
+	}
 	if v.DownloadStopped {
 		w.downloadStopped = true
+		return
+	}
+	if v.Error != "" && v.Done == 0 && v.Total == 0 && v.Rate == 0 && !v.Reset && !v.CheckpointFailed && !v.ProtocolFailed && v.ETag == "" && v.Modified == "" {
 		return
 	}
 	// Failure suppresses callbacks, not final checkpoint diagnostics.

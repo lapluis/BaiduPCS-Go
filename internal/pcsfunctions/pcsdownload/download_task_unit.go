@@ -35,6 +35,7 @@ type (
 		taskInfo *taskframework.TaskInfo // 任务信息
 
 		Cfg                *downloader.Config
+		Config             *pcsconfig.PCSConfig
 		PCS                *baidupcs.BaiduPCS
 		ParentTaskExecutor *taskframework.TaskExecutor
 
@@ -62,6 +63,7 @@ type (
 		OnTransferError                func(error)
 		ExpectedETag, ExpectedModified string
 		ProbeOnly                      bool // Inspect the current entity without writing a local file.
+		lastFailedResult               *taskframework.TaskUnitRunResult
 	}
 )
 
@@ -312,22 +314,47 @@ func (dtu *DownloadTaskUnit) download(downloadURL string, client *requester.HTTP
 	return nil
 }
 
+func (dtu *DownloadTaskUnit) config() *pcsconfig.PCSConfig {
+	if dtu != nil && dtu.Config != nil {
+		return dtu.Config
+	}
+	return pcsconfig.Config
+}
+
+// LastFailedResult returns the terminal failure result recorded by OnFailed.
+func (dtu *DownloadTaskUnit) LastFailedResult() *taskframework.TaskUnitRunResult {
+	if dtu == nil {
+		return nil
+	}
+	return dtu.lastFailedResult
+}
+
+func newPanHTTPClient(cfg *pcsconfig.PCSConfig) *requester.HTTPClient {
+	client := cfg.PanHTTPClient()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		// 去掉 Referer
+		if !cfg.EnableHTTPS {
+			req.Header.Del("Referer")
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	client.SetTimeout(6 * time.Minute)
+	client.SetKeepAlive(true)
+	return client
+}
+
 // panHTTPClient 获取包含特定User-Agent的HTTPClient
 func (dtu *DownloadTaskUnit) panHTTPClient() *requester.HTTPClient {
+	if dtu != nil && dtu.Config != nil {
+		client := newPanHTTPClient(dtu.Config)
+		client.SetCookiejar(nil)
+		return client
+	}
 	panClientOnce.Do(func() {
-		panClient = pcsconfig.Config.PanHTTPClient()
-		panClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			// 去掉 Referer
-			if !pcsconfig.Config.EnableHTTPS {
-				req.Header.Del("Referer")
-			}
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			return nil
-		}
-		panClient.SetTimeout(6 * time.Minute)
-		panClient.SetKeepAlive(true)
+		panClient = newPanHTTPClient(pcsconfig.Config)
 	})
 	client := *panClient
 	client.SetCookiejar(nil)
@@ -420,7 +447,8 @@ func (dtu *DownloadTaskUnit) locateDownload(result *taskframework.TaskUnitRunRes
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rawDlinks, err := GetLocateDownloadLinksWithContext(ctx, dtu.PCS, dtu.PcsPath)
+	cfg := dtu.config()
+	rawDlinks, err := GetLocateDownloadLinksWithConfig(ctx, dtu.PCS, dtu.PcsPath, cfg)
 	if err != nil {
 		result.ResultMessage = StrDownloadGetDlinkFailed
 		result.Err = err
@@ -444,7 +472,7 @@ func (dtu *DownloadTaskUnit) locateDownload(result *taskframework.TaskUnitRunRes
 	if strings.HasPrefix(raw_dlink.Host, "nb.cache") && dtu.DlinkPrefer < len(rawDlinks)-1 {
 		raw_dlink = rawDlinks[dtu.DlinkPrefer+1]
 	}
-	FixHTTPLinkURL(raw_dlink)
+	FixHTTPLinkURLWithHTTPS(raw_dlink, cfg.EnableHTTPS)
 	dlink := raw_dlink.String()
 
 	dtu.execPanDownload(dlink, result, &ok)
@@ -453,7 +481,7 @@ func (dtu *DownloadTaskUnit) locateDownload(result *taskframework.TaskUnitRunRes
 
 func (dtu *DownloadTaskUnit) pcsOrStreamingDownload(mode DownloadMode, result *taskframework.TaskUnitRunResult) (ok bool) {
 	dfunc := func(downloadURL string, jar http.CookieJar) error {
-		client := pcsconfig.Config.PCSHTTPClient()
+		client := dtu.config().PCSHTTPClient()
 		client.SetCookiejar(jar)
 		client.SetKeepAlive(true)
 		client.SetTimeout(10 * time.Minute)
@@ -581,6 +609,7 @@ func (dtu *DownloadTaskUnit) OnSuccess(lastRunResult *taskframework.TaskUnitRunR
 }
 
 func (dtu *DownloadTaskUnit) OnFailed(lastRunResult *taskframework.TaskUnitRunResult) {
+	dtu.lastFailedResult = lastRunResult
 	// 失败
 	if lastRunResult.Err == nil {
 		// result中不包含Err, 忽略输出

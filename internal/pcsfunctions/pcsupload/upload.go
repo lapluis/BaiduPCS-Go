@@ -18,8 +18,11 @@ import (
 
 type (
 	PCSUpload struct {
-		pcs        *baidupcs.BaiduPCS
-		targetPath string
+		pcs              *baidupcs.BaiduPCS
+		cfg              *pcsconfig.PCSConfig
+		targetPath       string
+		uploadClientOnce sync.Once
+		uploadClient     *requester.HTTPClient
 	}
 
 	EmptyReaderLen64 struct {
@@ -54,10 +57,28 @@ func (e EmptyReaderLen64) Len() int64 {
 }
 
 func NewPCSUpload(pcs *baidupcs.BaiduPCS, targetPath string) uploader.MultiUpload {
+	return NewPCSUploadWithConfig(pcs, targetPath, nil)
+}
+
+func NewPCSUploadWithConfig(pcs *baidupcs.BaiduPCS, targetPath string, cfg *pcsconfig.PCSConfig) uploader.MultiUpload {
 	return &PCSUpload{
 		pcs:        pcs,
+		cfg:        cfg,
 		targetPath: targetPath,
 	}
+}
+
+func (pu *PCSUpload) client(jar http.CookieJar) *requester.HTTPClient {
+	if pu.cfg == nil {
+		return getUploadClient(jar)
+	}
+	pu.uploadClientOnce.Do(func() {
+		pu.uploadClient = pu.cfg.PCSHTTPClient()
+		pu.uploadClient.SetTimeout(200 * time.Second)
+	})
+	client := *pu.uploadClient
+	client.SetCookiejar(jar)
+	return &client
 }
 
 func (pu *PCSUpload) lazyInit() {
@@ -104,7 +125,7 @@ func (pu *PCSUpload) TmpFile(ctx context.Context, uploadId, targetPath string, p
 		mr.AddFormFile("uploadedfile", "", r)
 		mr.CloseMultipart()
 
-		cli := getUploadClient(jar)
+		cli := pu.client(jar)
 		resp, err = cli.ReqWithContext(ctx, http.MethodPost, uploadURL, mr, nil)
 		if resp != nil {
 			// 不可恢复的错误

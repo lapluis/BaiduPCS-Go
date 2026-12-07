@@ -33,6 +33,7 @@ type (
 		PrintFormat       string
 
 		PCS               *baidupcs.BaiduPCS
+		Config            *pcsconfig.PCSConfig
 		UploadingDatabase *UploadingDatabase // 数据库
 		Parallel          int
 		IgnoreCachedMatch bool   // Caller already compared content; do not trust cached remote MD5.
@@ -50,7 +51,8 @@ type (
 		panFile  string
 		state    *uploader.InstanceState
 		// prepareResult 区分策略正常跳过与准备阶段真实失败。
-		prepareResult *taskframework.TaskUnitRunResult
+		prepareResult    *taskframework.TaskUnitRunResult
+		lastFailedResult *taskframework.TaskUnitRunResult
 	}
 )
 
@@ -427,16 +429,31 @@ func (utu *UploadTaskUnit) rapidUpload() (isContinue bool, result *taskframework
 	return
 }
 
+func (utu *UploadTaskUnit) config() *pcsconfig.PCSConfig {
+	if utu != nil && utu.Config != nil {
+		return utu.Config
+	}
+	return pcsconfig.Config
+}
+
+// LastFailedResult returns the terminal failure result recorded by OnFailed.
+func (utu *UploadTaskUnit) LastFailedResult() *taskframework.TaskUnitRunResult {
+	if utu == nil {
+		return nil
+	}
+	return utu.lastFailedResult
+}
+
 // upload 上传文件
 func (utu *UploadTaskUnit) upload() (result *taskframework.TaskUnitRunResult) {
 	utu.Step = StepUploadUpload
 
 	blockSize := getBlockSize(utu.LocalFileChecksum.Length)
 
-	muer := uploader.NewMultiUploader(NewPCSUpload(utu.PCS, utu.SavePath), rio.NewFileReaderAtLen64(utu.LocalFileChecksum.GetFile()), &uploader.MultiUploaderConfig{
+	muer := uploader.NewMultiUploader(NewPCSUploadWithConfig(utu.PCS, utu.SavePath, utu.Config), rio.NewFileReaderAtLen64(utu.LocalFileChecksum.GetFile()), &uploader.MultiUploaderConfig{
 		Parallel:       utu.Parallel,
 		BlockSize:      blockSize,
-		MaxRate:        pcsconfig.Config.MaxUploadRate,
+		MaxRate:        utu.config().MaxUploadRate,
 		Policy:         utu.Policy,
 		ValidateSource: utu.LocalFileChecksum.ValidateSnapshot,
 	}, utu.SavePath)
@@ -675,6 +692,7 @@ func (utu *UploadTaskUnit) OnSuccess(lastRunResult *taskframework.TaskUnitRunRes
 }
 
 func (utu *UploadTaskUnit) OnFailed(lastRunResult *taskframework.TaskUnitRunResult) {
+	utu.lastFailedResult = lastRunResult
 	// 失败
 	if lastRunResult.Err == nil {
 		// result中不包含Err, 忽略输出
