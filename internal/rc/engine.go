@@ -894,18 +894,22 @@ func copyAction(ctx context.Context, src, dst Endpoint, a *Action, o Options) er
 		var stage *downloadStage
 		if sremote {
 			_ = os.Remove(tmp)
-			base, _, e := downloadBase(sr.UID, sp, dp)
+			paths, e := downloadPathsFor(sr, sp, dp)
 			if e != nil {
 				return e
 			}
-			if e = prepareStageDirectory(filepath.Dir(base)); e != nil {
+			if e = prepareDownloadStateDirectory(paths.stateDir); e != nil {
 				return e
 			}
-			lease, e := lockDownload(base + ".lock")
+			lease, e := lockDownload(paths.stateBase + ".lock")
 			if e != nil {
 				return fmt.Errorf("download is already in use or state cannot be locked: %w", e)
 			}
 			defer lease.Close()
+			if e = acquireStageDirectory(paths.stageDir); e != nil {
+				return e
+			}
+			defer releaseStageDirectory(paths.stageDir)
 			prepared, e := stageFor(ctx, sr, sp, dp, *a.Source)
 			if e != nil {
 				return e

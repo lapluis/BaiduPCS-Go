@@ -215,7 +215,7 @@ func (r *Resolver) Resolve(s string) (Endpoint, error) {
 		return Endpoint{}, errors.New("remote paths use forward slashes")
 	}
 	if pcs, ok := r.store().BaiduPCS(uid); ok {
-		return Endpoint{FS: &Remote{PCS: pcs, UID: uid}, Root: path.Clean("/" + rest)}, nil
+		return Endpoint{FS: &Remote{PCS: pcs, UID: uid, ConfigDir: r.store().ConfigDir()}, Root: path.Clean("/" + rest)}, nil
 	}
 	return Endpoint{}, fmt.Errorf("remote %q refers to an account that is no longer logged in", alias)
 }

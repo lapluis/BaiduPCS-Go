@@ -15,6 +15,7 @@ import (
 
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs"
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs/pcserror"
+	"github.com/qjfoidnh/BaiduPCS-Go/internal/pcsconfig"
 )
 
 // Entry paths are relative to the requested root; hashes are content MD5 only.
@@ -230,9 +231,17 @@ func safeParents(p string) error {
 }
 
 type Remote struct {
-	mu  remoteMutex
-	PCS *baidupcs.BaiduPCS
-	UID uint64
+	mu        remoteMutex
+	PCS       *baidupcs.BaiduPCS
+	UID       uint64
+	ConfigDir string
+}
+
+func (r *Remote) configDir() string {
+	if r != nil && r.ConfigDir != "" {
+		return r.ConfigDir
+	}
+	return pcsconfig.GetConfigDir()
 }
 
 func (r *Remote) Identity() string { return fmt.Sprintf("baidu-%d", r.UID) }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -18,7 +19,10 @@ var errResumeIdentity = errors.New("download entity changed; partial data must b
 
 const stageMarker = "pcsclone-owned-download-state-v1\n"
 
-var stageDirectoryMu sync.Mutex
+var (
+	stageDirectoryMu     sync.Mutex
+	stageDirectoryActive = map[string]int{}
+)
 
 var readDownloadRecord = readDownloadRecordFile
 var statDownloadState = os.Stat
@@ -82,9 +86,15 @@ func ownedStageDirectory(dir string) bool {
 	b, err := io.ReadAll(io.LimitReader(f, int64(len(stageMarker))+1))
 	return err == nil && string(b) == stageMarker
 }
-func prepareStageDirectory(dir string) error {
-	stageDirectoryMu.Lock()
-	defer stageDirectoryMu.Unlock()
+func stageDirectoryKey(dir string) string {
+	clean := filepath.Clean(dir)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func prepareStageDirectoryLocked(dir string) error {
 	if err := safeParents(dir); err != nil {
 		return err
 	}
@@ -100,6 +110,103 @@ func prepareStageDirectory(dir string) error {
 	return os.WriteFile(filepath.Join(dir, ".owner"), []byte(stageMarker), 0600)
 }
 
+func prepareStageDirectory(dir string) error {
+	stageDirectoryMu.Lock()
+	defer stageDirectoryMu.Unlock()
+	return prepareStageDirectoryLocked(dir)
+}
+
+func acquireStageDirectory(dir string) error {
+	stageDirectoryMu.Lock()
+	defer stageDirectoryMu.Unlock()
+	if err := prepareStageDirectoryLocked(dir); err != nil {
+		return err
+	}
+	stageDirectoryActive[stageDirectoryKey(dir)]++
+	return nil
+}
+
+func releaseStageDirectory(dir string) {
+	stageDirectoryMu.Lock()
+	defer stageDirectoryMu.Unlock()
+	key := stageDirectoryKey(dir)
+	if n := stageDirectoryActive[key]; n > 1 {
+		stageDirectoryActive[key] = n - 1
+		return
+	}
+	delete(stageDirectoryActive, key)
+	cleanupStageDirectoryLocked(dir)
+}
+
+func cleanupStageDirectory(dir string) {
+	stageDirectoryMu.Lock()
+	defer stageDirectoryMu.Unlock()
+	if stageDirectoryActive[stageDirectoryKey(dir)] > 0 {
+		return
+	}
+	cleanupStageDirectoryLocked(dir)
+}
+
+func cleanupStageDirectoryLocked(dir string) {
+	if !ownedStageDirectory(dir) {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Name() != ".owner" {
+			return
+		}
+	}
+	ownerPath := filepath.Join(dir, ".owner")
+	if err := os.Remove(ownerPath); err != nil && !os.IsNotExist(err) {
+		return
+	}
+	if err := os.Remove(dir); err != nil && !os.IsNotExist(err) {
+		// Another process may have added a partial file between ReadDir and Remove.
+		// Restore the ownership marker so the directory stays recognized as ours.
+		_ = os.WriteFile(ownerPath, []byte(stageMarker), 0600)
+	}
+}
+
+func prepareDownloadStateDirectory(dir string) error {
+	if err := safeParents(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0700)
+}
+
+type downloadPaths struct {
+	abs       string
+	stageDir  string
+	stageBase string
+	stateDir  string
+	stateBase string
+}
+
+func downloadPathsFor(remote *Remote, source, destination string) (downloadPaths, error) {
+	abs, err := filepath.Abs(destination)
+	if err != nil {
+		return downloadPaths{}, err
+	}
+	var uid uint64
+	if remote != nil {
+		uid = remote.UID
+	}
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", uid, source, abs))))
+	stageDir := filepath.Join(filepath.Dir(abs), ".pcsclone-partials")
+	stateDir := filepath.Join(remote.configDir(), "rc-state", "downloads")
+	return downloadPaths{
+		abs:       abs,
+		stageDir:  stageDir,
+		stageBase: filepath.Join(stageDir, key),
+		stateDir:  stateDir,
+		stateBase: filepath.Join(stateDir, key),
+	}, nil
+}
+
 type downloadRecord struct {
 	Version                  int
 	Account                  uint64
@@ -113,29 +220,23 @@ type downloadStage struct {
 	info            downloadRecord
 }
 
-func downloadBase(uid uint64, source, destination string) (string, string, error) {
-	abs, err := filepath.Abs(destination)
-	if err != nil {
-		return "", "", err
-	}
-	key := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", uid, source, abs)))
-	return filepath.Join(filepath.Dir(abs), ".pcsclone-partials", fmt.Sprintf("%x", key)), abs, nil
-}
-
 func stageFor(ctx context.Context, remote *Remote, source, destination string, entry Entry) (stage downloadStage, stageErr error) {
 	defer func() { stageErr = preserveContextError(ctx, stageErr) }()
 	if err := ctx.Err(); err != nil {
 		return downloadStage{}, err
 	}
-	base, abs, err := downloadBase(remote.UID, source, destination)
+	paths, err := downloadPathsFor(remote, source, destination)
 	if err != nil {
 		return downloadStage{}, err
 	}
-	dir := filepath.Dir(base)
-	if err := prepareStageDirectory(dir); err != nil {
+	if err := prepareDownloadStateDirectory(paths.stateDir); err != nil {
 		return downloadStage{}, err
 	}
-	s := downloadStage{payload: base + ".part", record: base + ".json", info: downloadRecord{Version: 1, Account: remote.UID, Source: source, Destination: abs, ID: entry.ID, Size: entry.Size, Modified: entry.ModTime.UnixNano()}}
+	if err := prepareStageDirectory(paths.stageDir); err != nil {
+		return downloadStage{}, err
+	}
+	abs := paths.abs
+	s := downloadStage{payload: paths.stageBase + ".part", record: paths.stateBase + ".json", info: downloadRecord{Version: 1, Account: remote.UID, Source: source, Destination: abs, ID: entry.ID, Size: entry.Size, Modified: entry.ModTime.UnixNano()}}
 	for _, p := range []string{s.payload, s.record, s.payload + pcsdownload.DownloadSuffix} {
 		if info, e := os.Lstat(p); e == nil && !info.Mode().IsRegular() {
 			return s, fmt.Errorf("unsafe download state file: %s", p)
@@ -241,7 +342,7 @@ func (s *downloadStage) reset() (resetErr error) {
 			resetErr = fmt.Errorf("%w: reset download partial: %w", ErrCheckpointSave, resetErr)
 		}
 	}()
-	for _, p := range []string{s.payload, s.payload + pcsdownload.DownloadSuffix, s.record} {
+	for _, p := range []string{s.payload, s.payload + pcsdownload.DownloadSuffix, s.payload + pcsdownload.DownloadSuffix + ".lock", s.record} {
 		if err := removeDownloadState(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -292,6 +393,8 @@ func (s *downloadStage) save() (saveErr error) {
 func (s *downloadStage) cleanup() {
 	_ = os.Remove(s.record)
 	_ = os.Remove(s.payload + pcsdownload.DownloadSuffix)
+	_ = os.Remove(s.payload + pcsdownload.DownloadSuffix + ".lock")
+	cleanupStageDirectory(filepath.Dir(s.payload))
 }
 
 type completedDownload struct {
@@ -343,6 +446,9 @@ func (s *downloadStage) complete(ctx context.Context, name, payloadHash string) 
 	if len(b) > maxDownloadRecordSize {
 		return errDownloadRecordSize
 	}
+	if err := prepareDownloadStateDirectory(filepath.Dir(s.record)); err != nil {
+		return err
+	}
 	if err := safeParents(s.record + ".done"); err != nil {
 		return err
 	}
@@ -366,14 +472,16 @@ func (s *downloadStage) complete(ctx context.Context, name, payloadHash string) 
 	return os.Rename(nameTmp, s.record+".done")
 }
 func verifiedDownloadedFile(ctx context.Context, remote *Remote, source, destination string, a, b Entry) (bool, error) {
-	base, abs, err := downloadBase(remote.UID, source, destination)
+	paths, err := downloadPathsFor(remote, source, destination)
 	if err != nil {
 		return false, err
 	}
-	if err := safeParents(base + ".json.done"); err != nil {
+	abs := paths.abs
+	donePath := paths.stateBase + ".json.done"
+	if err := safeParents(donePath); err != nil {
 		return false, err
 	}
-	data, err := readDownloadRecordFile(base + ".json.done")
+	data, err := readDownloadRecordFile(donePath)
 	if os.IsNotExist(err) {
 		return false, nil
 	}

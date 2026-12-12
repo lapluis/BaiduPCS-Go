@@ -255,7 +255,7 @@ pcsclone 没有独立的 `upload`/`download` 命令：本地与网盘之间的 `
 
 - `mount`、`serve`、`bisync`、rclone Remote Control API。
 - 独立仓库拆分。
-- 不支持 Range 或缺少有效实体校验信息时的下载续传；有效下载断点位于目标旁 `.pcsclone-partials/`，按账号/源/目标隔离，身份不匹配时重下。
+- 不支持 Range 或缺少有效实体校验信息时的下载续传；未完成下载分片临时位于目标旁 `.pcsclone-partials/`（完成后自动清理），元数据/锁/完成记录位于配置目录 `rc-state/downloads/`，按账号/源/目标隔离，身份不匹配时重下。
 - 交互式覆盖确认、ACL/所有者/完整文件系统元数据同步。
 - 符号链接和特殊文件复制。
 - 旧 `rc` 前缀和隐式账号/工作目录。

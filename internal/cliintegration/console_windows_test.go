@@ -333,7 +333,7 @@ func runConsoleDownloadInterrupt(binary, root, mode string) error {
 	if info, err := os.Stat(checkpoint); err != nil || info.Size() == 0 {
 		return fmt.Errorf("missing range checkpoint: %v %v", info, err)
 	}
-	records, err := filepath.Glob(filepath.Join(root, ".pcsclone-partials", "*.json"))
+	records, err := filepath.Glob(filepath.Join(root, "rc-state", "downloads", "*.json"))
 	if err != nil || len(records) != 1 {
 		return fmt.Errorf("missing partial identity record: %v %v", records, err)
 	}
@@ -407,6 +407,9 @@ func runConsoleDownloadInterrupt(binary, root, mode string) error {
 	}
 	if !strings.Contains(out.String(), fmt.Sprintf("copied=1 skipped=0 deleted=0 failed=0 canceled=0 pending=0 bytes=%d", len(content))) {
 		return fmt.Errorf("wrong resumed summary: %s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, ".pcsclone-partials")); !os.IsNotExist(err) {
+		return fmt.Errorf("partials directory was not cleaned up after resume: %v", err)
 	}
 	for _, name := range []string{parts[0], checkpoint, records[0]} {
 		if _, err := os.Stat(name); !os.IsNotExist(err) {
