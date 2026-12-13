@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/qjfoidnh/BaiduPCS-Go/requester"
+	"github.com/qjfoidnh/BaiduPCS-Go/requester/transfer"
 )
 
 // Measure the downloader, local HTTP and file Sync together. Integrity checking
@@ -85,6 +86,53 @@ func BenchmarkDownloadToFile(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// Exercise the block generator used by pcsclone, including the handoff
+// between successive HTTP Range requests on the same worker.
+func BenchmarkBlockDownload(b *testing.B) {
+	const size = 64 << 20
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i*17 + i/65521)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "test.bin", time.Unix(1, 0), bytes.NewReader(content))
+	}))
+	defer server.Close()
+	client := requester.NewHTTPClient()
+	transport := &http.Transport{MaxIdleConnsPerHost: 4}
+	defer transport.CloseIdleConnections()
+	client.Client.Transport = transport
+	out, err := os.Create(filepath.Join(b.TempDir(), "out"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer out.Close()
+	b.ReportAllocs()
+	b.SetBytes(size)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		if err := out.Truncate(0); err != nil {
+			b.Fatal(err)
+		}
+		d := NewDownloader(server.URL, out, &Config{Mode: transfer.RangeGenMode_BlockSize, MaxParallel: 4, CacheSize: 256 << 10})
+		d.SetClient(client)
+		d.SetFileContentLength(size)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		b.StartTimer()
+		err := d.ExecuteWithContext(ctx)
+		b.StopTimer()
+		cancel()
+		if err != nil {
+			b.Fatal(err)
+		}
+		got, err := os.ReadFile(out.Name())
+		if err != nil || !bytes.Equal(got, content) {
+			b.Fatalf("download mismatch: %v", err)
 		}
 	}
 }

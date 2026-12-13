@@ -252,6 +252,25 @@ func (utu *UploadTaskUnit) rapidUpload() (isContinue bool, result *taskframework
 		return true
 	}
 
+	local := utu.LocalFileChecksum
+	needDigest := len(local.MD5) != md5.Size || len(local.SliceMD5) != md5.Size
+	blockSize := getBlockSize(local.Length)
+	// The precreate request needs every block digest. Overlap the initial
+	// scan with the independent directory lookup, never with a remote write.
+	// Keep results private until both operations and the snapshot check pass.
+	var hashed chan struct{}
+	var computed checksum.LocalFileChecksum
+	var hashErr error
+	if needDigest && len(local.BlocksList) == 0 && local.Length > blockSize {
+		computed = *local
+		hashCtx, cancel := context.WithCancel(ctx)
+		hashed = make(chan struct{})
+		go func() {
+			defer close(hashed)
+			hashErr = computed.SumUploadWithContext(hashCtx, blockSize)
+		}()
+		defer func() { cancel(); <-hashed }()
+	}
 	fdl, pcsError := utu.PCS.CacheFilesDirectoriesListWithContext(ctx, utu.panDir, baidupcs.DefaultOrderOptions)
 	if err := ctx.Err(); err != nil {
 		result.ResultMessage, result.Err = "用户取消上传", err
@@ -286,9 +305,19 @@ func (utu *UploadTaskUnit) rapidUpload() (isContinue bool, result *taskframework
 	fmt.Printf("[%s] 开始计算文件元信息, 请稍候...\n", utu.taskInfo.Id())
 
 	// 经测试, 文件的 crc32 值并非秒传文件所必需
-	if len(utu.LocalFileChecksum.MD5) != md5.Size || len(utu.LocalFileChecksum.SliceMD5) != md5.Size {
-		err := utu.LocalFileChecksum.SumWithContext(ctx, checksum.CHECKSUM_MD5|checksum.CHECKSUM_SLICE_MD5)
-		if err != nil {
+	if needDigest {
+		switch {
+		case hashed != nil:
+			<-hashed
+			if hashErr == nil && ctx.Err() == nil {
+				local.LocalFileMeta = computed.LocalFileMeta
+			}
+		case len(local.BlocksList) == 0:
+			hashErr = local.SumUploadWithContext(ctx, blockSize)
+		default:
+			hashErr = local.SumWithContext(ctx, checksum.CHECKSUM_MD5|checksum.CHECKSUM_SLICE_MD5)
+		}
+		if err := errors.Join(hashErr, ctx.Err()); err != nil {
 			// 不重试
 			result.ResultMessage = "计算文件秒传信息错误"
 			result.Err = err
@@ -343,10 +372,8 @@ func (utu *UploadTaskUnit) rapidUpload() (isContinue bool, result *taskframework
 	}
 	b64Content := strings.TrimRight(base64.StdEncoding.EncodeToString(dataContent), "=")
 
-	blockSize := getBlockSize(utu.LocalFileChecksum.Length)
-
-	fmt.Printf("[%s] 开始计算文件分块md5, 请稍候...\n", utu.taskInfo.Id())
-	if utu.LocalFileChecksum.LocalFileMeta.BlocksList == nil || len(utu.LocalFileChecksum.LocalFileMeta.BlocksList) == 0 {
+	if len(utu.LocalFileChecksum.BlocksList) == 0 {
+		fmt.Printf("[%s] 开始计算文件分块md5, 请稍候...\n", utu.taskInfo.Id())
 		err = utu.LocalFileChecksum.CalculateChunkedSumWithContext(ctx, blockSize)
 		if err != nil {
 			// 不重试

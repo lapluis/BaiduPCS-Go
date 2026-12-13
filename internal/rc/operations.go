@@ -120,7 +120,7 @@ func Check(ctx context.Context, src, dst Endpoint, o Options) (checkErr error) {
 			differences++
 			continue
 		}
-		equal, err := same(ctx, src, dst, k, s, d, o)
+		equal, err := same(ctx, src, dst, k, *s, *d, o)
 		if err != nil {
 			return err
 		}
@@ -239,8 +239,7 @@ func Delete(ctx context.Context, e Endpoint, mode string, o Options) (deleteErr 
 		return fmt.Errorf("planned deletions %d exceed --max-delete %d", len(files), o.MaxDelete)
 	}
 	for _, k := range files {
-		old := m[k]
-		if err = unchanged(ctx, e, k, &old); err != nil {
+		if err = unchanged(ctx, e, k, m[k]); err != nil {
 			return err
 		}
 	}
@@ -256,8 +255,7 @@ func Delete(ctx context.Context, e Endpoint, mode string, o Options) (deleteErr 
 			removed[k] = true
 			continue
 		}
-		old := m[k]
-		if err = unchanged(ctx, e, k, &old); err != nil {
+		if err = unchanged(ctx, e, k, m[k]); err != nil {
 			return err
 		}
 		if err = e.FS.Remove(ctx, e.At(k), false); err != nil {
@@ -283,9 +281,9 @@ func Delete(ctx context.Context, e Endpoint, mode string, o Options) (deleteErr 
 			}
 			old := m[k]
 			if k == "" {
-				old = purgeRoot
+				old = &purgeRoot
 			}
-			if err = unchangedDirectory(ctx, e, k, &old); err != nil {
+			if err = unchangedDirectory(ctx, e, k, old); err != nil {
 				return err
 			}
 			if o.DryRun {
@@ -296,7 +294,7 @@ func Delete(ctx context.Context, e Endpoint, mode string, o Options) (deleteErr 
 				if !empty {
 					return fmt.Errorf("directory is not empty: %s", item)
 				}
-				if err := unchangedDirectory(ctx, e, k, &old); err != nil {
+				if err := unchangedDirectory(ctx, e, k, old); err != nil {
 					return err
 				}
 				if err := logAction(o, "would-rmdir", item); err != nil {
@@ -331,32 +329,28 @@ func Listing(ctx context.Context, e Endpoint, recursive bool, depth int, f Filte
 	return out, nil
 }
 
-// Only read-only commands can prune excluded trees. Transfer and deletion
-// plans need a complete snapshot, including entries protected by filters.
+func listingPath(dir, name string) (string, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return "", errors.New("unsafe directory entry")
+	}
+	if dir == "" {
+		return name, nil
+	}
+	return dir + "/" + name, nil
+}
+
+// Only read-only commands may prune excluded trees. A recheck uses an empty filter.
 func walkListing(ctx context.Context, e Endpoint, recursive bool, depth int, f Filter, visit func(Entry) error) error {
-	var walk func(string, int) error
-	walk = func(rel string, level int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		items, err := e.FS.List(ctx, e.At(rel))
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	return walkDirectories(ctx, e, recursive && (depth < 0 || depth > 1), func(dir scanDir, items []Entry, enqueue func(scanDir)) error {
 		for _, v := range items {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if v.Name == "" || v.Name == "." || v.Name == ".." || strings.ContainsAny(v.Name, "/\\") {
-				return errors.New("unsafe directory entry")
+			name, err := listingPath(dir.rel, v.Name)
+			if err != nil {
+				return err
 			}
-			v.Path = v.Name
-			if rel != "" {
-				v.Path = rel + "/" + v.Name
-			}
+			v.Path = name
 			// Include and files-from rules can match a descendant even if
 			// its parent is not selected.
 			if (v.IsDir && f.excluded(v.Path)) || (!v.IsDir && !f.Match(v.Path)) {
@@ -365,13 +359,10 @@ func walkListing(ctx context.Context, e Endpoint, recursive bool, depth int, f F
 			if err := visit(v); err != nil {
 				return err
 			}
-			if v.IsDir && recursive && (depth < 0 || level < depth) {
-				if err = walk(v.Path, level+1); err != nil {
-					return err
-				}
+			if v.IsDir && recursive && (depth < 0 || dir.level < depth) {
+				enqueue(scanDir{rel: v.Path, level: dir.level + 1})
 			}
 		}
 		return ctx.Err()
-	}
-	return walk("", 1)
+	})
 }

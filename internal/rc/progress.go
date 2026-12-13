@@ -39,9 +39,12 @@ func runProgressCallback(o Options, snapshot ProgressSnapshot) (err error) {
 type transferSettingsKey struct{}
 type progressKey struct{}
 type workerSettings struct {
-	Threads  int    `json:"threads"`
-	ETag     string `json:"etag,omitempty"`
-	Modified string `json:"modified,omitempty"`
+	UploadThreads int `json:"upload_threads,omitempty"`
+	Threads       int `json:"threads"`
+	ThreadLimit   int `json:"thread_limit,omitempty"`
+	budget        *downloadBudget
+	ETag          string `json:"etag,omitempty"`
+	Modified      string `json:"modified,omitempty"`
 }
 type transferProgress struct {
 	Done, Total, Rate int64
@@ -70,6 +73,16 @@ func downloadThreads(o Options) int {
 		transfers = 1
 	}
 	return max(1, min(threads, budget/transfers))
+}
+
+func uploadThreads(o Options) int {
+	// Separate from --download-threads. Every active file must retain a
+	// connection, including files still queued for this slot.
+	budget := o.MaxConnections
+	if budget < 1 {
+		budget = 16
+	}
+	return min(4, max(1, budget/max(1, o.Transfers)))
 }
 func (r Result) String() string {
 	return fmt.Sprintf("copied=%d skipped=%d deleted=%d failed=%d canceled=%d pending=%d bytes=%d", r.Copied, r.Skipped, r.Deleted, r.Failed, r.Canceled, r.Pending, r.Bytes)

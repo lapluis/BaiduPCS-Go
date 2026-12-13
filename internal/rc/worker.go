@@ -1,7 +1,6 @@
 package rc
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -41,6 +41,11 @@ func worker(ctx context.Context, kind string, uid uint64, src, dst string, rate 
 	settings, _ := ctx.Value(transferSettingsKey{}).(workerSettings)
 	if settings.Threads < 1 {
 		settings.Threads = 1
+	}
+	if kind == "download" && settings.budget != nil {
+		settings.Threads, _ = settings.budget.current()
+		settings.ThreadLimit = settings.budget.ceiling
+		ctx = context.WithValue(ctx, transferSettingsKey{}, settings)
 	}
 	encoded, _ := json.Marshal(settings)
 	cmd := exec.CommandContext(ctx, exe, "__rc_transfer", kind, strconv.FormatUint(uid, 10), src, dst, strconv.FormatInt(rate, 10), string(encoded))
@@ -76,7 +81,19 @@ func executeWorkerCommand(ctx context.Context, cmd *exec.Cmd, kind string, uid u
 			_ = cmd.Cancel()
 		})
 	}
-	err = cmd.Run()
+	settings, _ := ctx.Value(transferSettingsKey{}).(workerSettings)
+	if kind == "download" && settings.budget != nil && settings.Threads < settings.ThreadLimit {
+		stop, joined := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(joined)
+			settings.budget.forward(input, settings.Threads, stop)
+		}()
+		err = cmd.Run()
+		close(stop)
+		<-joined
+	} else {
+		err = cmd.Run()
+	}
 	output.finish()
 	if failureStop != nil {
 		failureStop.Stop()
@@ -147,21 +164,18 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 			return errors.New("invalid worker settings")
 		}
 	}
-	if settings.Threads < 1 || settings.Threads > 32 {
+	if settings.Threads < 1 || settings.Threads > 32 ||
+		settings.ThreadLimit != 0 && (settings.ThreadLimit < settings.Threads || settings.ThreadLimit > 32) {
 		return errors.New("invalid download threads")
+	}
+	if settings.UploadThreads < 0 || settings.UploadThreads > 4 {
+		return errors.New("invalid upload threads")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	go func() {
-		scanner := bufio.NewScanner(os.Stdin)
-		for scanner.Scan() {
-			if scanner.Text() == "cancel" {
-				cancel()
-				return
-			}
-		}
-		cancel()
-	}()
+	var target atomic.Int32
+	target.Store(int32(settings.Threads))
+	go readWorkerControl(os.Stdin, cancel, &target, settings.ThreadLimit)
 	progressOut := os.Stdout
 	quiet, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
@@ -231,7 +245,7 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 			if errors.Is(err, pcsupload.ErrCheckpointSave) {
 				report(transferProgress{CheckpointFailed: true})
 			}
-		}, IgnoreCachedMatch: true, LocalFileChecksum: checksum.NewLocalFileChecksum(args[2], int(baidupcs.SliceMD5Size)), SavePath: args[3], PCS: pcs, UploadingDatabase: db, Parallel: 1, PrintFormat: pcsupload.DefaultPrintFormat, UploadStatistic: statistic, Policy: baidupcs.OverWritePolicy}
+		}, IgnoreCachedMatch: true, LocalFileChecksum: checksum.NewLocalFileChecksum(args[2], int(baidupcs.SliceMD5Size)), SavePath: args[3], PCS: pcs, UploadingDatabase: db, Parallel: max(1, settings.UploadThreads), PrintFormat: pcsupload.DefaultPrintFormat, UploadStatistic: statistic, Policy: baidupcs.OverWritePolicy}
 		executor.Append(uploadUnit, 0)
 	} else if kind == "download" || kind == "probe" {
 		if kind == "download" {
@@ -258,6 +272,10 @@ func RunWorkerWithConfig(args []string, cfg *pcsconfig.PCSConfig) (err error) {
 		statistic := &pcsdownload.DownloadStatistic{}
 		statistic.StartTimer()
 		dlCfg := &downloader.Config{Mode: transfer.RangeGenMode_BlockSize, MaxParallel: settings.Threads, CacheSize: cfg.CacheSize, BlockSize: baidupcs.InitRangeSize, MaxRate: rate, InstanceStateStorageFormat: downloader.InstanceStateStorageFormatProto3, TryHTTP: !cfg.EnableHTTPS}
+		if settings.ThreadLimit > settings.Threads {
+			dlCfg.MaxParallel = settings.ThreadLimit
+			dlCfg.ParallelTarget = &target
+		}
 		downloadUnit = &pcsdownload.DownloadTaskUnit{ProbeOnly: kind == "probe", Context: ctx, Config: cfg, Progress: onProgress, ExpectedETag: settings.ETag, ExpectedModified: settings.Modified, OnProbe: func(etag, modified string) {
 			report(transferProgress{Total: info.Size, ETag: etag, Modified: modified})
 		}, OnTransferError: func(err error) {

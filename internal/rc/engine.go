@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,8 +35,7 @@ type Plan struct {
 	Source, Destination Endpoint
 	Actions             []Action
 	Move                bool
-	SourceDirs          []string
-	SourceSnapshot      map[string]Entry
+	SourceSnapshot      inventory
 }
 type Result struct {
 	Copied, Skipped, Deleted, Failed int
@@ -45,42 +45,94 @@ type Result struct {
 
 type comparisonParallelKey struct{}
 
-func snapshot(ctx context.Context, e Endpoint) (map[string]Entry, error) {
+// Entries are immutable after capture. Plans share them with their snapshots
+// instead of allocating a second copy of every source and destination entry.
+type inventory map[string]*Entry
+
+func snapshot(ctx context.Context, e Endpoint) (inventory, error) {
 	root, err := e.FS.Stat(ctx, e.Root)
 	if err != nil {
 		return nil, err
 	}
+	return snapshotDirectory(ctx, e, root)
+}
+
+func snapshotDirectory(ctx context.Context, e Endpoint, root Entry) (inventory, error) {
 	if !root.IsDir {
 		return nil, errors.New("directory expected")
 	}
-	out := map[string]Entry{}
-	var walk func(string) error
-	walk = func(rel string) error {
-		items, err := e.FS.List(ctx, e.At(rel))
-		if err != nil {
-			return err
+	var out inventory
+	err := walkDirectories(ctx, e, true, func(dir scanDir, items []Entry, enqueue func(scanDir)) error {
+		if out == nil {
+			out = make(inventory, len(items))
 		}
-		for _, v := range items {
-			if v.Name == "" || v.Name == "." || v.Name == ".." || strings.ContainsAny(v.Name, "/\\") {
-				return fmt.Errorf("unsafe entry name %q", v.Name)
+		// Our backends allocate a fresh slice per directory. Retain that
+		// storage as the snapshot. Other backends may return borrowed data.
+		switch e.FS.(type) {
+		case *Local, *Remote:
+		default:
+			items = slices.Clone(items)
+		}
+		for i := range items {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			v.Path = path.Join(rel, v.Name)
-			if _, ok := out[v.Path]; ok {
-				return fmt.Errorf("duplicate path %s", v.Path)
+			v := &items[i]
+			name, err := listingPath(dir.rel, v.Name)
+			if err != nil {
+				return err
 			}
-			out[v.Path] = v
+			if _, ok := out[name]; ok {
+				return fmt.Errorf("duplicate path %s", name)
+			}
+			v.Path = name
+			out[name] = v
 			if v.IsDir {
-				if err = walk(v.Path); err != nil {
-					return err
-				}
+				enqueue(scanDir{rel: name, level: dir.level + 1})
 			}
 		}
 		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	err = walk("")
-	return out, err
+	return out, nil
 }
-func sortedKeys(m map[string]Entry) []string {
+
+// A deletion preflight only needs to remember which original paths were
+// seen. Never replace or consume the plan's inventory, even on a failed scan.
+func recheckSource(ctx context.Context, e Endpoint, original inventory) error {
+	root, err := e.FS.Stat(ctx, e.Root)
+	if err != nil {
+		return err
+	}
+	changed := errors.New("source tree changed; deletion blocked")
+	if !root.IsDir {
+		return changed
+	}
+	seen := make(map[string]struct{}, len(original))
+	err = walkListing(ctx, e, true, -1, Filter{}, func(cur Entry) error {
+		old := original[cur.Path]
+		if old == nil || cur.IsDir != old.IsDir || !sameIdentity(cur, *old) ||
+			(!cur.IsDir && (cur.Size != old.Size || !cur.ModTime.Equal(old.ModTime))) {
+			return changed
+		}
+		if _, dup := seen[cur.Path]; dup {
+			return changed
+		}
+		seen[old.Path] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(seen) != len(original) {
+		return changed
+	}
+	return ctx.Err()
+}
+
+func sortedKeys(m inventory) []string {
 	keys := make([]string, 0, len(m))
 	for p := range m {
 		keys = append(keys, p)
@@ -88,6 +140,71 @@ func sortedKeys(m map[string]Entry) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// Filter once before sorting and Windows collision checks. Keep the complete
+// source inventory for deletion safety, including every protected path.
+func selectedKeys(ctx context.Context, source inventory, o Options) ([]string, error) {
+	capacity := len(source)
+	if o.Filter.Files != nil {
+		capacity = min(capacity, len(o.Filter.Files))
+	}
+	keys := make([]string, 0, capacity)
+	for name, entry := range source {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if entry.IsDir {
+			if !o.CreateEmptyDirs || !o.Filter.MatchDirectory(name) {
+				continue
+			}
+		} else if !o.Filter.Match(name) {
+			continue
+		}
+		keys = append(keys, name)
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+// Reject an over-limit sync before comparing file contents. Only paths
+// scheduled for removal need sorting. Directories follow their children.
+func syncRemovals(ctx context.Context, source, dest inventory, o Options) (files, dirs []string, err error) {
+	count := 0
+	for name, entry := range dest {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		_, exists := source[name]
+		if entry.IsDir {
+			if !exists && (o.DeleteExcluded || o.Filter.MatchDirectory(name)) {
+				dirs = append(dirs, name)
+			}
+			continue
+		}
+		if exists && (!o.DeleteExcluded || o.Filter.Match(name)) {
+			continue
+		}
+		if !o.DeleteExcluded && !o.Filter.Match(name) {
+			continue
+		}
+		count++
+		if o.MaxDelete < 0 || count <= o.MaxDelete {
+			files = append(files, name)
+		}
+	}
+	if o.MaxDelete >= 0 && count > o.MaxDelete {
+		return nil, nil, fmt.Errorf("planned deletions %d exceed --max-delete %d", count, o.MaxDelete)
+	}
+	sort.Strings(files)
+	sort.Slice(dirs, func(i, j int) bool {
+		if len(dirs[i]) == len(dirs[j]) {
+			return dirs[i] < dirs[j]
+		}
+		return len(dirs[i]) > len(dirs[j])
+	})
+	return files, dirs, nil
+}
+
 func validatePair(a, b Endpoint) error {
 	if err := ValidateDestination(b); err != nil {
 		return err
@@ -228,56 +345,72 @@ func BuildPlan(ctx context.Context, src, dst Endpoint, mode string, o Options) (
 	if err != nil {
 		return nil, fmt.Errorf("source scan: %w", err)
 	}
-	dm := map[string]Entry{}
-	_, statErr := dst.FS.Stat(ctx, dst.Root)
+	dm := inventory{}
+	p := &Plan{Source: src, Destination: dst, Move: mode == "move"}
+	root, statErr := dst.FS.Stat(ctx, dst.Root)
 	if statErr == nil {
-		dm, err = snapshot(ctx, dst)
+		dm, err = snapshotDirectory(ctx, dst, root)
 		if err != nil {
 			return nil, fmt.Errorf("destination scan: %w", err)
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		p.Actions = append(p.Actions, Action{Kind: "mkdir", Path: ""})
+	} else {
 		return nil, statErr
 	}
-	p := &Plan{Source: src, Destination: dst, Move: mode == "move", SourceSnapshot: sm}
-	if errors.Is(statErr, os.ErrNotExist) {
-		p.Actions = append(p.Actions, Action{Kind: "mkdir", Path: ""})
-	}
-	if _, local := dst.FS.(*Local); local {
-		if err := validateSelectedLocalPaths(sm, dm, o); err != nil {
+	var deleteFiles, deleteDirs []string
+	if mode == "sync" {
+		deleteFiles, deleteDirs, err = syncRemovals(ctx, sm, dm, o)
+		if err != nil {
 			return nil, err
 		}
 	}
-	var candidates []Action
-	comparisons := 0
-	for _, k := range sortedKeys(sm) {
-		s := sm[k]
-		d, exists := dm[k]
-		if s.IsDir {
-			p.SourceDirs = append(p.SourceDirs, k)
-			if o.CreateEmptyDirs && o.Filter.MatchDirectory(k) {
-				if exists && !d.IsDir {
+	keys, err := selectedKeys(ctx, sm, o)
+	if err != nil {
+		return nil, err
+	}
+	if _, local := dst.FS.(*Local); local {
+		if err := validateSelectedLocalPaths(keys, dm); err != nil {
+			return nil, err
+		}
+	}
+	if o.CreateEmptyDirs {
+		files := keys[:0]
+		for _, k := range keys {
+			if !sm[k].IsDir {
+				files = append(files, k)
+				continue
+			}
+			if d, exists := dm[k]; exists {
+				if !d.IsDir {
 					return nil, fmt.Errorf("file/directory conflict: %s", k)
 				}
-				if !exists {
-					p.Actions = append(p.Actions, Action{Kind: "mkdir", Path: k})
-				}
+			} else {
+				p.Actions = append(p.Actions, Action{Kind: "mkdir", Path: k})
 			}
-			continue
 		}
-		if !o.Filter.Match(k) {
-			continue
+		keys = files
+	}
+	firstFile := len(p.Actions)
+	p.Actions = slices.Grow(p.Actions, len(keys)+len(deleteFiles)+len(deleteDirs))
+	comparisons := 0
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		for parent := path.Dir(k); parent != "."; parent = path.Dir(parent) {
+		s := sm[k]
+		d, exists := dm[k]
+		for parent := snapshotParent(k); parent != ""; parent = snapshotParent(parent) {
 			if d, ok := dm[parent]; ok && !d.IsDir {
 				return nil, fmt.Errorf("file blocks target directory: %s", parent)
 			}
 		}
-		a := Action{Kind: "copy", Path: k, Source: &s}
+		a := Action{Kind: "copy", Path: k, Source: s}
 		if exists {
 			if d.IsDir {
 				return nil, fmt.Errorf("file/directory conflict: %s", k)
 			}
-			a.Destination = &d
+			a.Destination = d
 			if o.IgnoreExisting {
 				a.Kind = "skip"
 				a.Reason = "ignore-existing"
@@ -288,8 +421,9 @@ func BuildPlan(ctx context.Context, src, dst Endpoint, mode string, o Options) (
 				comparisons++
 			}
 		}
-		candidates = append(candidates, a)
+		p.Actions = append(p.Actions, a)
 	}
+	candidates := p.Actions[firstFile:]
 	if err := validatePlannedBytes(candidates); err != nil {
 		return nil, err
 	}
@@ -351,35 +485,14 @@ dispatchComparisons:
 	if compareErr != nil {
 		return nil, compareErr
 	}
-	if len(p.Actions) == 0 {
-		p.Actions = candidates
-	} else {
-		p.Actions = append(p.Actions, candidates...)
+	for _, k := range deleteFiles {
+		p.Actions = append(p.Actions, Action{Kind: "delete", Path: k, Destination: dm[k]})
 	}
-	if mode == "sync" {
-		count := 0
-		keys := sortedKeys(dm)
-		for _, k := range keys {
-			d := dm[k]
-			if _, exists := sm[k]; d.IsDir || (exists && (!o.DeleteExcluded || o.Filter.Match(k))) {
-				continue
-			}
-			if !o.DeleteExcluded && !o.Filter.Match(k) {
-				continue
-			}
-			p.Actions = append(p.Actions, Action{Kind: "delete", Path: k, Destination: &d})
-			count++
-		}
-		sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
-		for _, k := range keys {
-			d := dm[k]
-			if _, exists := sm[k]; d.IsDir && !exists && (o.DeleteExcluded || o.Filter.MatchDirectory(k)) {
-				p.Actions = append(p.Actions, Action{Kind: "rmdir", Path: k, Destination: &d})
-			}
-		}
-		if o.MaxDelete >= 0 && count > o.MaxDelete {
-			return nil, fmt.Errorf("planned deletions %d exceed --max-delete %d", count, o.MaxDelete)
-		}
+	for _, k := range deleteDirs {
+		p.Actions = append(p.Actions, Action{Kind: "rmdir", Path: k, Destination: dm[k]})
+	}
+	if p.Move || len(deleteFiles)+len(deleteDirs) > 0 {
+		p.SourceSnapshot = sm
 	}
 	return p, nil
 }
@@ -544,6 +657,10 @@ func execute(ctx context.Context, p *Plan, o Options, sampleTime func() time.Tim
 	o.Transfers = min(n, max(1, contentJobs))
 	_, remoteSource := p.Source.FS.(*Remote)
 	_, localTarget := p.Destination.FS.(*Local)
+	var grants *downloadBudget
+	if remoteSource && localTarget {
+		grants = newDownloadBudget(o, contentJobs)
+	}
 	watchTails := remoteSource && localTarget && o.Transfers > 1 && o.Retries > 0 && o.BWLimit == 0
 	fastPeerCompleted := false // protected by mu, like the completed-file counters
 	jobs := make(chan Action)
@@ -599,7 +716,7 @@ func execute(ctx context.Context, p *Plan, o Options, sampleTime func() time.Tim
 				active++
 				progress.start(a)
 				mu.Unlock()
-				actionCtx := context.WithValue(ctx, transferSettingsKey{}, workerSettings{Threads: downloadThreads(o)})
+				actionCtx := context.WithValue(ctx, transferSettingsKey{}, workerSettings{Threads: downloadThreads(o), UploadThreads: uploadThreads(o), budget: grants})
 				actionCtx = context.WithValue(actionCtx, progressKey{}, func(v transferProgress) { mu.Lock(); progress.update(a.Path, v); mu.Unlock() })
 				var err error
 				if a.Kind == "skip" {
@@ -674,6 +791,9 @@ func execute(ctx context.Context, p *Plan, o Options, sampleTime func() time.Tim
 						mu.Unlock()
 					}
 				}
+				if grants != nil && (a.Kind == "copy" || p.Move && a.Kind == "skip" && a.Reason == "identical") {
+					grants.finish()
+				}
 				if cause := context.Cause(ctx); err != nil && (errors.Is(cause, ErrProgressCallback) || errors.Is(cause, ErrLogCallback)) {
 					err = errors.Join(err, cause)
 				}
@@ -733,18 +853,8 @@ dispatch:
 		}
 	}
 	if hasDelete && p.SourceSnapshot != nil {
-		now, err := snapshot(ctx, p.Source)
-		if err != nil {
+		if err := recheckSource(ctx, p.Source, p.SourceSnapshot); err != nil {
 			return result, err
-		}
-		if len(now) != len(p.SourceSnapshot) {
-			return result, errors.New("source tree changed; deletion blocked")
-		}
-		for k, old := range p.SourceSnapshot {
-			cur, ok := now[k]
-			if !ok || cur.IsDir != old.IsDir || !sameIdentity(cur, old) || (!cur.IsDir && (cur.Size != old.Size || !cur.ModTime.Equal(old.ModTime))) {
-				return result, errors.New("source tree changed; deletion blocked")
-			}
 		}
 	}
 	// All deletion candidates are rechecked before the first delete.
@@ -883,18 +993,10 @@ func copyAction(ctx context.Context, src, dst Endpoint, a *Action, o Options) er
 		if err := safeParents(dp); err != nil {
 			return err
 		}
-		f, err := os.CreateTemp(filepath.Dir(dp), ".pcs-rc-*")
-		if err != nil {
-			return err
-		}
-		tmp := f.Name()
-		if err := f.Close(); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
+		var tmp string
+		var err error
 		var stage *downloadStage
 		if sremote {
-			_ = os.Remove(tmp)
 			paths, e := downloadPathsFor(sr, sp, dp)
 			if e != nil {
 				return e
@@ -911,7 +1013,7 @@ func copyAction(ctx context.Context, src, dst Endpoint, a *Action, o Options) er
 				return e
 			}
 			defer releaseStageDirectory(paths.stageDir)
-			prepared, e := stageFor(ctx, sr, sp, dp, *a.Source)
+			prepared, e := loadStage(ctx, sr, sp, paths, *a.Source)
 			if e != nil {
 				return e
 			}
@@ -950,7 +1052,15 @@ func copyAction(ctx context.Context, src, dst Endpoint, a *Action, o Options) er
 				return errors.Join(err, saveErr)
 			}
 		} else {
+			f, errCreate := os.CreateTemp(filepath.Dir(dp), ".pcs-rc-*")
+			if errCreate != nil {
+				return errCreate
+			}
+			tmp = f.Name()
 			defer os.Remove(tmp)
+			if err := f.Close(); err != nil {
+				return err
+			}
 			err = copyLocal(ctx, sp, tmp, perTransferRate(o))
 		}
 		if err != nil {
@@ -1135,7 +1245,7 @@ func snapshotParent(name string) string {
 	return ""
 }
 
-func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Options, planned map[string]Entry, removedFiles ...string) (removeErr error) {
+func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Options, planned inventory, removedFiles ...string) (removeErr error) {
 	defer func() { removeErr = preserveContextError(ctx, removeErr) }()
 	var root Entry
 	if includeRoot {
@@ -1187,7 +1297,7 @@ func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Opt
 		}
 		old := m[k]
 		if k == "" {
-			old = root
+			old = &root
 		}
 		if planned != nil && k != "" {
 			var ok bool
@@ -1203,7 +1313,7 @@ func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Opt
 		if !empty {
 			continue
 		}
-		if err = unchangedDirectory(ctx, e, k, &old); err != nil {
+		if err = unchangedDirectory(ctx, e, k, old); err != nil {
 			return err
 		}
 		if o.DryRun {

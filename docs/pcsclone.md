@@ -228,13 +228,17 @@ pcsclone 的账号、别名和 `rc-state/` 都写在自己的目录。正常命�
 
 字符串或筛选选项缺少值时会立即报错，例如 `--exclude --dry-run` 不会执行传输。值本身以 `-` 开头时使用等号形式，例如 `--exclude=-draft*`、`--log-file=-transfer.log`；凭据选项同样适用。负整数可以分开书写，例如 `--max-delete -1`。以 `-` 开头的位置参数放在 `--` 之后。
 
-### 4.6 下载并发、进度与取消后重试
+### 4.6 传输并发、进度与取消后重试
 
 ```powershell
 & .\build\pcsclone.exe copy bd:/Backup D:\Downloads -P --transfers 4 --download-threads 4 --max-connections 16
 ```
 
-`--transfers` 是同时传输的文件数上限（默认 4）；`--download-threads` 是每个文件的 Range 并发上限（默认 4，范围 1–32）；`--max-connections` 是文件传输连接预算（默认 16，范围 1–256，不能小于 `--transfers`）。本次计划中需要复制或移动内容校验的文件数较少时，按这些文件分配带宽和连接额度，纯元数据跳过不占内容传输额度。单文件可使用完整的 `--bwlimit` 额度及最多 `min(download-threads, max-connections)` 个 Range 线程；文件数充足时，每文件线程数仍不超过 `floor(max-connections / transfers)`。小文件可能使用更少连接。服务端忽略 Range 时自动使用单流；预算不包含账号、目录、直链等控制接口请求。增加并发能否提速需要用实际账号和线路验证。
+`--transfers` 限制同时传输的文件数（默认 4）。`--max-connections` 限制文件传输连接总数（默认 16，范围 1–256，不能小于 `--transfers`）。按需要复制或移动内容校验的文件数分配额度，纯元数据跳过不占用额度。账号、目录、直链等控制请求单独处理。递归扫描网盘时最多同时列出 4 个不同目录，单个目录仍逐页获取。
+
+`--download-threads` 设置每个文件的 Range 并发上限（默认 4，范围 1–32）。不限速的网盘到本地下载会把已完成文件释放的连接分给仍在下载的文件。例如设置 `--transfers 4 --download-threads 8 --max-connections 16` 时，4 个文件各可用 4 个连接，剩下 2 个文件时各可用 8 个。调度器会为排队任务保留额度。小文件可能使用更少连接，服务端忽略 Range 时自动使用单流。设置正值 `--bwlimit` 后保持初始分配，单文件任务可使用完整带宽额度。
+
+分片上传按每个文件分到的连接数并行发送，单文件最多 4 个分片同时上传。需要串行传输时使用 `--transfers 1 --max-connections 1`。首次准备多分片文件时，程序一边查询目标目录，一边顺序读取本地文件计算整文件、前缀和分片 MD5。预创建请求等到校验值齐全、源文件状态复核通过后才发送。
 
 目录计划中的比较并发由 `--checkers` 控制，还受连接预算和待比较文件数限制。远端哈希下载同样使用 `--download-threads`，各比较槽位共同遵守 `--max-connections`；并行比较按槽位分摊带宽，单文件比较使用完整的 `--bwlimit` 额度。串行 `check` 按一个比较槽位分配默认下载资源，移动删除源前的远端哈希校验也遵守传输线程预算。
 
@@ -244,7 +248,7 @@ pcsclone 的账号、别名和 `rc-state/` 都写在自己的目录。正常命�
 
 返回弱 ETag（`W/"…"`）的资源使用完整单流下载，不复用分片断点；初始探测若只返回文件前缀，会关闭该响应并重新请求完整文件。[RFC 9110 §13.1.5](https://httpwg.org/specs/rfc9110#field.if-range) 禁止把弱 ETag 用于 `If-Range`，它也不能证明不同分片具有逐字节一致的版本。
 
-恢复旧断点时同样遵守当前并发限制。调低 `--download-threads` 或连接预算后，多余未完成区间会排队执行；再次取消仍会保存这些区间，无需丢弃断点重下。
+恢复旧断点时同样遵守当前并发限制。调低 `--download-threads` 或连接预算后，多余未完成区间会排队执行。进度没有变化时跳过重复的定时刷盘，取消时仍会先刷新文件数据，再保存全部未完成区间。
 
 `-P` 在终端原地刷新总字节、实时速度、已用时间、ETA 和正在传输的文件。速度停止更新时显示为零，无法估计的 ETA 显示 `--`。重定向、`--log-file` 和 JSON 日志不包含终端控制码，进度最多每 5 秒一条，结束时仍输出摘要。
 
@@ -394,7 +398,7 @@ BaiduPCS-Go download --saveto D:\Downloads /我的资源/1.mp4
 | `--policy skip` | `--ignore-existing` |
 | `--policy overwrite` | pcsclone 默认覆盖不同内容；相同内容跳过 |
 | `--policy rsync` | `--size-only`（同大小跳过；默认内容比较更强） |
-| `-p N` 单文件线程数 | worker 固定 `Parallel: 1`，没有对应参数 |
+| `-p N` 单文件线程数 | 按 `--max-connections` 和实际文件并发数自动分配，单文件最多同时上传 4 个分片 |
 | `-l N` 同时上传文件数 | `--transfers N`（默认 4） |
 | `--retry N` | `--retries N`，按整个文件重试 worker；默认 2 次额外重试 |
 | `--norapid` | 未提供；worker 仍会尝试秒传 |

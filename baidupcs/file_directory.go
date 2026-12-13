@@ -252,8 +252,10 @@ func (pcs *BaiduPCS) filesDirectoriesListWithContext(ctx context.Context, path s
 	}
 	// A listing must use the same ordering for every page.
 	order := *options
-	seen := make(map[int64]struct{}, maxListNum)
-	seenPaths := make(map[string]struct{}, maxListNum)
+	// Size these from the first non-empty response. Most subdirectories
+	// contain far fewer than a full page, especially during parallel walks.
+	var seen map[int64]struct{}
+	var seenPaths map[string]struct{}
 	// Relative directory queries may return relative or absolute paths. Compare
 	// their rooted identities while preserving the server's original spelling.
 	listingRoot := pathpkg.Clean(PathSeparator + path)
@@ -287,6 +289,10 @@ func (pcs *BaiduPCS) filesDirectoriesListWithContext(ctx context.Context, path s
 		if len(jsonData.List) == 0 {
 			return data, nil
 		}
+		if seen == nil {
+			seen = make(map[int64]struct{}, len(jsonData.List))
+			seenPaths = make(map[string]struct{}, len(jsonData.List))
+		}
 
 		// 转换为 FileDirectory 并按 fs_id 去重
 		pageList := make(FileDirectoryList, 0, len(jsonData.List))
@@ -311,7 +317,11 @@ func (pcs *BaiduPCS) filesDirectoriesListWithContext(ctx context.Context, path s
 		}
 		// 修复MD5
 		pageList.fixMD5()
-		data = append(data, pageList...)
+		if data == nil {
+			data = pageList
+		} else {
+			data = append(data, pageList...)
+		}
 
 		if len(jsonData.List) < maxListNum {
 			return data, nil // 已取完最后一页

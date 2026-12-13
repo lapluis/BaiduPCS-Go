@@ -536,8 +536,12 @@ func (der *Downloader) ExecuteWithContext(ctx context.Context) (resultErr error)
 	}
 
 	// 数据处理
-	parallel := der.SelectParallel(single, der.config.MaxParallel, status.TotalSize(), bii.Ranges) // 实际的下载并行量
-	blockSize, err := der.SelectBlockSizeAndInitRangeGen(single, status, parallel)                 // 实际的BlockSize
+	initial := der.config.MaxParallel
+	if target := der.config.ParallelTarget; target != nil {
+		initial = min(initial, max(1, int(target.Load())))
+	}
+	parallel := der.SelectParallel(single, initial, status.TotalSize(), bii.Ranges) // 实际的下载并行量
+	blockSize, err := der.SelectBlockSizeAndInitRangeGen(single, status, parallel)  // 实际的BlockSize
 	if err != nil {
 		return err
 	}
@@ -584,16 +588,27 @@ func (der *Downloader) ExecuteWithContext(ctx context.Context) (resultErr error)
 		writeMu = &sync.Mutex{}
 	)
 	activeRanges := bii.Ranges
+	// A successful partial probe (normally 32 KiB) is a complete request,
+	// not a failed multi-MiB block. Queue its uncovered suffix immediately
+	// and include it in every checkpoint until a worker claims it.
+	if !isInstance && !single && resp != nil && resp.StatusCode == http.StatusPartialContent && len(activeRanges) != 0 {
+		first := activeRanges[0]
+		begin, end, _, ok := parseContentRangeBounds(resp.Header.Get("Content-Range"))
+		if ok && begin == 0 && end < first.LoadEnd()-1 {
+			der.monitor.pendingRanges = transfer.RangeList{{Begin: end + 1, End: first.LoadEnd()}}
+			first.StoreEnd(end + 1)
+		}
+	}
 	if len(activeRanges) > parallel {
 		// Retain unassigned saved ranges in the monitor's checkpointed queue.
 		// Dropping them would mark their missing bytes as already downloaded.
-		der.monitor.pendingRanges = append(transfer.RangeList(nil), activeRanges[parallel:]...)
+		der.monitor.pendingRanges = append(der.monitor.pendingRanges, activeRanges[parallel:]...)
 		activeRanges = activeRanges[:parallel]
 	}
-	for k, r := range activeRanges {
+	newWorker := func(k int) *Worker {
 		loadBalancer := loadBalancerResponseList.SequentialGet()
 		if loadBalancer == nil {
-			continue
+			return nil
 		}
 
 		worker := NewWorker(k, loadBalancer.URL, writer)
@@ -604,6 +619,23 @@ func (der *Downloader) ExecuteWithContext(ctx context.Context) (resultErr error)
 		worker.etag = der.firstInfo.ETag
 		worker.lastModified = der.firstInfo.LastModified
 		worker.SetTotalSize(der.firstInfo.ContentLength)
+		worker.SetAcceptRange(der.firstInfo.AcceptRanges)
+		return worker
+	}
+	if !single && der.config.ParallelTarget != nil {
+		der.monitor.grow = func(id int) *Worker {
+			if id >= der.config.MaxParallel || id >= int(der.config.ParallelTarget.Load()) {
+				return nil
+			}
+			return newWorker(id)
+		}
+		defer func() { der.monitor.grow = nil }()
+	}
+	for k, r := range activeRanges {
+		worker := newWorker(k)
+		if worker == nil {
+			continue
+		}
 
 		// 使用第一个连接
 		// 断点续传时不使用
@@ -611,7 +643,6 @@ func (der *Downloader) ExecuteWithContext(ctx context.Context) (resultErr error)
 			worker.firstResp = resp
 		}
 
-		worker.SetAcceptRange(der.firstInfo.AcceptRanges)
 		worker.SetRange(r) // 分配Range
 		der.monitor.Append(worker)
 	}

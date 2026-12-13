@@ -106,7 +106,7 @@ func TestWindowsUnicodeExcludedDestinationStaysDistinct(t *testing.T) {
 
 func TestWindowsNativeCaseAliasesStillRejected(t *testing.T) {
 	for _, pair := range [][2]string{{"a.txt", "A.TXT"}, {"ä.txt", "Ä.txt"}, {"σ.txt", "Σ.txt"}} {
-		err := validateSelectedLocalPaths(map[string]Entry{pair[0]: {}, pair[1]: {}}, nil, opts())
+		err := validateSelectedLocalPaths([]string{pair[0], pair[1]}, nil)
 		if err == nil || !strings.Contains(err.Error(), "case collision") {
 			t.Errorf("native case alias accepted: %v err=%v", pair, err)
 		}

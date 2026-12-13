@@ -34,6 +34,7 @@ type (
 		writeMu            *sync.Mutex
 		execMu             sync.Mutex
 		runWG              sync.WaitGroup
+		finished           chan<- struct{} // coalesced notification to the monitor
 		parentCtx          context.Context
 		controlMu          sync.Mutex
 		paused             bool
@@ -273,6 +274,10 @@ func (wer *Worker) runAsync() {
 	go func() {
 		defer wer.runWG.Done()
 		wer.Execute()
+		select {
+		case wer.finished <- struct{}{}:
+		default:
+		}
 	}()
 }
 

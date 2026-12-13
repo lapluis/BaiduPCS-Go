@@ -21,6 +21,7 @@ type (
 	//Monitor 线程监控器
 	Monitor struct {
 		workers         WorkerList
+		grow            func(int) *Worker  // new ranged worker within the current grant
 		pendingRanges   transfer.RangeList // Saved ranges waiting for a worker.
 		status          *transfer.DownloadStatus
 		instanceState   *InstanceState
@@ -112,6 +113,12 @@ func (mt *Monitor) CompletedChan() <-chan struct{} {
 
 // GetAvailableWorker 获取空闲的worker
 func (mt *Monitor) GetAvailableWorker() *Worker {
+	mt.scheduleMu.Lock()
+	defer mt.scheduleMu.Unlock()
+	return mt.availableWorkerLocked()
+}
+
+func (mt *Monitor) availableWorkerLocked() *Worker {
 	workerCount := len(mt.workers)
 	for i := mt.lastAvaliableIndex; i < mt.lastAvaliableIndex+workerCount; i++ {
 		index := i % workerCount
@@ -128,7 +135,13 @@ func (mt *Monitor) GetAvailableWorker() *Worker {
 
 // GetAllWorkersRange 获取所有worker的范围
 func (mt *Monitor) GetAllWorkersRange() transfer.RangeList {
-	allWorkerRanges := make(transfer.RangeList, 0, len(mt.workers))
+	mt.scheduleMu.Lock()
+	defer mt.scheduleMu.Unlock()
+	return mt.workerRangesLocked()
+}
+
+func (mt *Monitor) workerRangesLocked() transfer.RangeList {
+	allWorkerRanges := make(transfer.RangeList, 0, len(mt.workers)+len(mt.pendingRanges))
 	for _, worker := range mt.workers {
 		allWorkerRanges = append(allWorkerRanges, worker.GetRange())
 	}
@@ -138,9 +151,43 @@ func (mt *Monitor) GetAllWorkersRange() transfer.RangeList {
 // saveCheckpoint never certifies bytes that are only in the output's write
 // cache. Downloader workers share one output and its write mutex.
 func (mt *Monitor) saveCheckpoint() error {
+	return mt.checkpoint(nil)
+}
+
+// last is local to the monitor's periodic loop. A retry wait or pause with
+// no committed bytes can reuse the last durable state. Final saves always
+// flush, even when the last periodic save saw the same offset.
+func (mt *Monitor) checkpoint(last *int64) error {
 	if mt.instanceState == nil || !mt.instanceState.checkSaveFile() {
 		return nil
 	}
+	if mt.status == nil {
+		return fmt.Errorf("%w: %w: missing download status", ErrCheckpointSave, ErrResumeFileMismatch)
+	}
+	if last != nil && *last == mt.status.Downloaded() {
+		if err := mt.instanceState.verifyCheckpoint(); err != nil {
+			return fmt.Errorf("%w: %w", ErrCheckpointSave, err)
+		}
+		return nil
+	}
+	// Keep range assignment and the generator position consistent for Put.
+	// Payload writes only need to wait for Sync and the copy in flushRanges.
+	mt.scheduleMu.Lock()
+	defer mt.scheduleMu.Unlock()
+	ranges, done, err := mt.flushRanges()
+	if err != nil {
+		return err
+	}
+	if err := mt.instanceState.Put(&transfer.DownloadInstanceInfo{DownloadStatus: mt.status, Ranges: ranges}); err != nil {
+		return err
+	}
+	if last != nil {
+		*last = done
+	}
+	return nil
+}
+
+func (mt *Monitor) flushRanges() (transfer.RangeList, int64, error) {
 	if len(mt.workers) != 0 {
 		worker := mt.workers[0]
 		if worker.writeMu != nil {
@@ -149,24 +196,25 @@ func (mt *Monitor) saveCheckpoint() error {
 		}
 		if file, ok := worker.writerAt.(interface{ Sync() error }); ok {
 			if err := file.Sync(); err != nil {
-				return fmt.Errorf("%w: %w", ErrCheckpointSave, err)
+				return nil, 0, fmt.Errorf("%w: %w", ErrCheckpointSave, err)
 			}
 		}
 	}
 	// Marshal a detached range snapshot: workers can advance the live ranges
 	// after a completed write while this goroutine serializes the checkpoint.
-	live := mt.GetAllWorkersRange()
-	ranges := make(transfer.RangeList, len(live))
-	for i, r := range live {
+	ranges := mt.workerRangesLocked()
+	for i, r := range ranges {
 		if r != nil {
 			ranges[i] = &transfer.Range{Begin: r.LoadBegin(), End: r.LoadEnd()}
 		}
 	}
-	return mt.instanceState.Put(&transfer.DownloadInstanceInfo{DownloadStatus: mt.status, Ranges: ranges})
+	return ranges, mt.status.Downloaded(), nil
 }
 
 // NumLeftWorkers 剩余的worker数量
 func (mt *Monitor) NumLeftWorkers() (num int) {
+	mt.scheduleMu.Lock()
+	defer mt.scheduleMu.Unlock()
 	for _, worker := range mt.workers {
 		if !worker.Completed() {
 			num++
@@ -182,6 +230,8 @@ func (mt *Monitor) SetReloadWorker(b bool) {
 
 // IsLeftWorkersAllFailed 剩下的线程是否全部失败
 func (mt *Monitor) IsLeftWorkersAllFailed() bool {
+	mt.scheduleMu.Lock()
+	defer mt.scheduleMu.Unlock()
 	failedNum := 0
 	for _, worker := range mt.workers {
 		if worker.Completed() {
@@ -292,28 +342,57 @@ func (mt *Monitor) Resume() {
 	}
 }
 
-// TryAddNewWork 尝试加入新range
+// availableOrGrow is called with scheduleMu held and work ready to assign.
+// Never take capacity from a worker with a pending or throttled range.
+func (mt *Monitor) availableOrGrow() *Worker {
+	if idle := mt.availableWorkerLocked(); idle != nil {
+		return idle
+	}
+	if !mt.running || mt.grow == nil || len(mt.workers) == 0 {
+		return nil
+	}
+	for _, w := range mt.workers {
+		if w.retryBlocked() || w.status.StatusCode() == StatusCodeTooManyConnections {
+			return nil
+		}
+	}
+	w := mt.grow(len(mt.workers))
+	if w != nil {
+		w.parentCtx = mt.workers[0].parentCtx
+		w.finished = mt.workers[0].finished
+		w.SetDownloadStatus(mt.status)
+		mt.workers = append(mt.workers, w)
+		mt.isReloadWorker = true
+	}
+	return w
+}
+
+// TryAddNewWork assigns one unclaimed range if the request budget allows.
 func (mt *Monitor) TryAddNewWork() {
+	mt.tryAddNewWork()
+}
+
+func (mt *Monitor) tryAddNewWork() bool {
 	mt.scheduleMu.Lock()
 	defer mt.scheduleMu.Unlock()
 	if mt.stopped || mt.paused.Load() {
-		return
+		return false
 	}
 	if mt.status == nil {
-		return
+		return false
 	}
 	gen := mt.status.RangeListGen()
 	if len(mt.pendingRanges) == 0 && (gen == nil || gen.IsDone()) {
-		return
+		return false
 	}
 
 	if !mt.resetController.CanReset() { //能否建立新连接
-		return
+		return false
 	}
 
-	availableWorker := mt.GetAvailableWorker()
+	availableWorker := mt.availableOrGrow()
 	if availableWorker == nil {
-		return
+		return false
 	}
 
 	// 有空闲的range, 执行
@@ -327,7 +406,7 @@ func (mt *Monitor) TryAddNewWork() {
 	}
 	if r == nil {
 		// 没有range了
-		return
+		return false
 	}
 
 	availableWorker.SetRange(r)
@@ -336,6 +415,7 @@ func (mt *Monitor) TryAddNewWork() {
 	mt.resetController.AddResetNum()
 	pcsverbose.Verbosef("MONITOR: worker[%d] add new range: %s\n", availableWorker.ID(), r.ShowDetails())
 	availableWorker.runAsync()
+	return true
 }
 
 // DynamicSplitWorker 动态分配线程
@@ -362,12 +442,6 @@ func (mt *Monitor) DynamicSplitWorker(worker *Worker) {
 		return
 	}
 
-	// 筛选空闲的Worker
-	availableWorker := mt.GetAvailableWorker()
-	if availableWorker == nil || worker == availableWorker { // 没有空的
-		return
-	}
-
 	workerRange := worker.GetRange()
 
 	begin := workerRange.LoadBegin()
@@ -383,10 +457,11 @@ func (mt *Monitor) DynamicSplitWorker(worker *Worker) {
 		return
 	}
 
-	// 折半
-	availableWorkerRange := availableWorker.GetRange()
-	availableWorkerRange.StoreBegin(middle) // middle不能加1
-	availableWorkerRange.StoreEnd(end)
+	availableWorker := mt.availableOrGrow()
+	if availableWorker == nil || worker == availableWorker {
+		return
+	}
+	availableWorker.SetRange(&transfer.Range{Begin: middle, End: end})
 	availableWorker.ClearStatus()
 
 	workerRange.StoreEnd(middle)
@@ -507,8 +582,10 @@ func (mt *Monitor) execute(cancelCtx context.Context, progressFailed <-chan stru
 	stopWorkers = cancelWorkers
 	mt.scheduleMu.Lock()
 	mt.running = true
+	finished := make(chan struct{}, 1)
 	for _, worker := range mt.workers {
 		worker.parentCtx = workerCtx
+		worker.finished = finished
 		worker.SetDownloadStatus(mt.status)
 		worker.runAsync()
 	}
@@ -516,6 +593,7 @@ func (mt *Monitor) execute(cancelCtx context.Context, progressFailed <-chan stru
 
 	ticker := time.NewTicker(990 * time.Millisecond)
 	ticker2 := time.NewTicker(99 * time.Millisecond)
+	lastCheckpoint := int64(-1)
 	defer ticker.Stop()
 	defer ticker2.Stop()
 
@@ -541,7 +619,7 @@ func (mt *Monitor) execute(cancelCtx context.Context, progressFailed <-chan stru
 			mt.status.UpdateSpeeds() // 更新速度
 
 			// 保存断点信息到文件
-			if err := mt.saveCheckpoint(); err != nil {
+			if err := mt.checkpoint(&lastCheckpoint); err != nil {
 				mt.err = err
 				return
 			}
@@ -579,9 +657,12 @@ func (mt *Monitor) execute(cancelCtx context.Context, progressFailed <-chan stru
 					mt.ResetWorker(worker)
 				}
 			} // end if 2
+		case <-finished:
 		case <-ticker2.C:
-			// 加入新range
-			mt.TryAddNewWork()
 		} //end select
+		// A completion may free multiple workers. The timer also picks up
+		// new grants, expired reset budgets and resumes without a completion.
+		for cancelCtx.Err() == nil && mt.tryAddNewWork() {
+		}
 	} //end for
 }

@@ -6,7 +6,7 @@
 - 使用、迁移与构建指南：[pcsclone.md](pcsclone.md)
 - 命令契约：[pcsclone-command-contract.md](pcsclone-command-contract.md)
 
-## 当前验证总览（截至 2026-11-20）
+## 当前验证总览（截至 2026-12-14）
 
 | 维度 | 当前状态 | 关键结果与说明 |
 | --- | --- | --- |
@@ -14,8 +14,48 @@
 | 全仓构建、静态检查与竞态测试 | 已通过 | `go build ./...`、`go vet ./...`、`git diff --check`、Windows Go 1.27.4 原生 `go test -race`、Go 1.23 Windows 386 兼容测试及本地回归脚本 `scripts/test-pcsclone-local.ps1` 均通过 |
 | 单账号实盘核心功能（`/Temp`） | 已通过 | 2026-11-20 实测 `about`、`mkdir`、`copy` 上传/过滤、`ls`/`lsf`/`lsd`/`lsjson`、`stat --hash`、`size`、`copyto` 下载校验、`check`、`sync`、`move`、`deletefile`、`purge`、`baidu link`/`search`/`share create|list|cancel`/`offline list`/`recycle list` |
 | 大文件并发下载与慢尾重连 | 已通过 | 2026-11-15 至 16 日完成 9 轮 4 × 1 GiB 实盘并发下载；前 8 轮自然下载 58.05–79.90 秒（均速约 60.1 MiB/s），第 9 轮受控限速触发 1 次自动断点重连并恢复至 25.5–38.7 MiB/s；36 份副本 SHA256 全部一致 |
-| 断点中断与加解密安全发布 | 本地已验证 | Windows 独立控制台回环 HTTP 中断/续传（Ctrl-C 退出码 130、无残留 worker）与 `tool enc`/`dec` 独占临时文件原子发布均通过回归 |
-| 剩余待验证项 | 待执行 | 见文末[待验证事项](#待验证事项)：外部/跨账号 `baidu transfer`、双账号跨账号中转、真实网盘大文件 Ctrl-C 终端续传、线上 GitHub Actions 首次触发 |
+| 断点中断与加解密安全发布 | 已通过 | Windows 独立控制台完成回环 HTTP 和真实网盘跨进程续传。两次 Ctrl-C 均退出 130，旧目标保留，无残留子进程。`tool enc`/`dec` 独占临时文件原子发布已通过本地回归 |
+| 剩余待验证项 | 待执行 | 见文末[待验证事项](#待验证事项)，包括外部分享、跨账号中转、线上 GitHub Actions 首次触发 |
+
+---
+
+## 2026-12-14 递归扫描、传输调度与同步计划
+
+在 Windows amd64、Go 1.27.4 上对比 `9b529b6` 和本次优化版。实盘使用单账号的隔离目录，记录命令从启动到退出的耗时，不含退出后的 SHA-256 复核。表中每项取三轮中位数，括号内为最小值和最大值。线路和网盘负载会改变耗时，单次结果可能反向。
+
+| 任务 | 基线耗时（秒） | 优化后耗时（秒） | 中位耗时减少 |
+| --- | ---: | ---: | ---: |
+| 递归 `size --json`，15 个子目录、12 个文件 | 7.081（6.064–8.339） | 2.935（2.363–4.555） | 58.6% |
+| 单文件上传，每次新生成 128 MiB 随机数据 | 22.817（20.652–31.977） | 11.710（11.312–13.286） | 48.7% |
+| 下载 768 MiB，连接预算 8 | 32.627（21.613–58.385） | 22.548（19.263–23.857） | 30.9% |
+| 下载 768 MiB，连接预算 16 | 26.910（20.892–33.066） | 20.575（18.778–21.663） | 23.5% |
+
+- 递归 `lsjson -R` 的输出及顺序与基线一致。同一棵树的单次耗时从 10.414 秒降至 2.396 秒，`sync --dry-run --size-only --max-delete 0` 从 10.814 秒降至 5.683 秒。
+- 上传使用 `--transfers 1 --max-connections 4 --retries 0`，6 个文件均回下载校验。下载使用 32、96、128、512 MiB 四个文件，设置 `--transfers 4 --download-threads 8`，每档预算各有 3 组新旧版本对照，48 份副本 SHA-256 均一致。试验中的 16 MiB 分块出现过 HTTP 403，正式对照保持原有最大 4 MiB 分块。
+- 512 MiB 实盘下载在 4 MiB/s 限速下以 4、2 个线程分别中断，保存进度依次为 41,811,968 和 49,807,360 字节。第二次从启动到达到检查点阈值仅耗时 4.22 秒。改用 6 个线程完成续传，SHA-256 一致，目标旁无临时分片目录。
+- 同步到本地时，`--max-delete 0` 拦截超限计划，预演未写入。允许删除 1 个自建样本后复制 2 个文件、跳过 10 个、删除 1 个，排除文件保留。复跑跳过全部 12 个文件。随后调整了超限检查和排序顺序，`TestSyncLimitPrecedesContentComparison` 验证超限时不会调用内容哈希，并检查正常计划的删除顺序。
+- 最后一次同步调整后，在含中文路径和空目录的本地测试树上对照 13 组 `copy`、`sync`、`move` 预演。1,491 行输出的操作集合和退出码与基线一致。实际同步在上限 11 时被拦截，改为 12 后复制 28 个、跳过 62 个、删除 12 个。90 份目标内容通过 SHA-256 验证，36 个排除文件未改变，再次同步没有复制或删除。
+
+实盘结束后再次校验了 109 个本地测试文件的清单和下载副本的 SHA-256。清理了网盘和本地隔离目录，并按每个样本的源和目标路径清除了测试专属状态记录。网盘 `Temp` 的直接子目录数恢复到测试前的 9 个。
+
+本地基准的 `B/op` 表示每次操作累计分配的字节数，进程峰值内存需另行测量。
+
+| 基准 | 基线 | 优化后 |
+| --- | ---: | ---: |
+| 一万文件同步计划，5 轮耗时中位数 | 9.875 ms | 3.414 ms |
+| 同一计划的累计分配量和次数 | 18.08 MB，约 60,195 次 | 4.09 MB，89 次 |
+| 64 MiB 首次上传计算整文件、前缀、分片 MD5 的累计分配量 | 68.18 MB | 1.05 MB |
+| 64 MiB、4 线程回环 HTTP 分块下载，3 轮耗时中位数 | 1.333 s | 0.130 s |
+
+当前代码还缩小了补充分片 MD5 时的读取缓冲区。下方 `two-pass` 子基准使用该缓冲区，累计分配量约 9.46 MB。要复现上表的原始基线，需在 `9b529b6` 上单独运行旧的两次读取流程。回环 HTTP 测试用于测量分块交接开销，公网表现以上方实盘数据为准。
+
+```powershell
+go test ./internal/rc -run '^$' -bench '^BenchmarkSyncPlanIgnoreExisting$' -benchmem -count=5 -benchtime=500ms
+go test ./pcsutil/checksum -run '^$' -bench '^BenchmarkUploadDigests$' -benchmem -count=3 -benchtime=3x
+go test ./requester/downloader -run '^$' -bench '^BenchmarkBlockDownload$' -benchmem -count=3 -benchtime=1x
+```
+
+本机通过全仓构建、`go vet ./...`、`go test -race ./...` 和 PowerShell 本地回归。发布脚本完成 Linux、Windows、macOS 的 amd64 和 arm64 六个目标构建。另用 Go 1.23.12 在 Windows 386 目标下运行了 `baidupcs`、`internal/rc`、`pcsupload`、`checksum`、`downloader`、`uploader` 六个包的测试。
 
 ---
 
@@ -126,11 +166,15 @@ files 3/4 | active 1 | failed 0 | elapsed 1m49s
 
 1. **外部/跨账号 `baidu transfer`**：需使用其他账号或外部公开分享链接（含提取码、`--collect` 与目标目录自动创建）实盘验证。
 2. **双账号跨账号中转**：当前测试机仅配置单远端账号；双账号中转逻辑已由模拟双账号单元测试覆盖，实盘需准备两个独立测试账号并在临时目录验证。
-3. **真实网盘大文件 Ctrl-C 中断与续传**：当前已通过 Windows 独立控制台回环 HTTP 验证；如需对真实百度网盘大文件复测，可使用以下模板（替换为隔离测试目录）：
+3. **线上 GitHub Actions 发布流水线**。本地已构建 Linux、Windows、macOS 的 amd64 和 arm64 六个目标。仍需在 fork 仓库启用并观察[发布工作流](../.github/workflows/main.yml)的首次线上完整运行，检查兼容性、漏洞扫描、打包及发布步骤。
+
+## 真实网盘下载续传复测
+
+将示例路径换为已知 SHA-256 的独立测试文件。首次运行中按 Ctrl-C，确认退出码为 130。再次执行并核对最终文件的 SHA-256。
 
 ```powershell
 $pcs = 'D:\src\BaiduPCS-Go\build\pcsclone.exe'
-$remote = 'Lapluis:/Temp/pcsclone-test-<ID>/fixture.bin'
+$remote = 'bd:/Temp/pcsclone-test-<ID>/fixture.bin'
 $testDir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("pcsclone-check-" + [guid]::NewGuid()))
 $target = Join-Path $testDir.FullName 'fixture.bin'
 $copyArgs = @('copyto', $remote, $target, '-P', '--transfers', '1', '--download-threads', '1', '--max-connections', '1', '--use-json-log')
@@ -140,5 +184,3 @@ $LASTEXITCODE
 $LASTEXITCODE
 Get-FileHash -Algorithm SHA256 -LiteralPath $target
 ```
-
-4. **线上 GitHub Actions 发布流水线**：[`.github/workflows/main.yml`](../.github/workflows/main.yml) 已调整为仅发布 `pcsclone` 的六个 64 位目标（Linux/Windows/macOS × `amd64`/`arm64`，按 `.go-version` Go 1.27.4 构建、保留 Windows Go 1.23 兼容性门禁与二进制 `govulncheck` 扫描，并支持 `pcsclone-v*` tag 自动发布 Release）；需在 fork 仓库的 GitHub Actions 页面启用工作流后观察首次线上完整运行，并持续审查第三方依赖版本告警。

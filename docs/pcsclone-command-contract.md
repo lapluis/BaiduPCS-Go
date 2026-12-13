@@ -102,6 +102,7 @@ pcsclone 没有独立的 `upload`/`download` 命令：本地与网盘之间的 `
 - 文本列表每行一个路径；目录追加 `/`。`lsjson` 的 `Path` 不带尾斜线，目录由 `IsDir` 表示。
 - `tree` 的 `--depth 1` 表示直接子项，默认无限；`--depth` 接受 `-1` 或正整数，不接受 0。
 - 列表命令要求 PATH 是目录；单文件信息使用 `stat`。
+- 递归列出网盘目录、统计大小和构建快照时，最多同时扫描 4 个不同目录。单个目录的页次保持串行，列表结果按相对路径排序。任何目录读取失败都会中止当前扫描，部分结果不能用于规划删除。
 
 ### 4.3 JSON 输出
 
@@ -167,7 +168,12 @@ pcsclone 没有独立的 `upload`/`download` 命令：本地与网盘之间的 `
 
 `--dry-run`/`-n`、`--include`、`--exclude`、`--files-from`、`--checksum`、`--size-only`、`--ignore-existing`、`--update`、`--transfers N`、`--checkers N`、`--retries N`、`--bwlimit RATE`、`--max-delete N`、`--delete-excluded`、`--create-empty-src-dirs`、`--delete-empty-src-dirs`、`--progress`/`-P`。
 
-下载并发：`--download-threads N`（默认 4，1–32）、`--max-connections N`（默认 16，1–256）。`--transfers` 是同时传输文件数的上限（默认 4），不能超过连接预算。按计划中需要复制或移动内容校验的文件数分配额度，纯元数据跳过不占内容传输额度。单文件最多使用 `min(download-threads, max-connections)` 个 Range 线程；文件数充足时，每文件实际并发不超过 `min(download-threads, floor(max-connections / transfers))`。小文件或不支持 Range 的服务端可能使用更少连接。预算不包含账号、目录和直链等控制接口请求。
+`--max-connections N`（默认 16，1–256）限制文件传输连接总数。`--transfers` 是同时传输文件数的上限（默认 4），不能超过连接预算。初始槽位数取同时传输上限与需要复制或移动内容校验的文件数中的较小值，极低带宽时还会缩减。纯元数据跳过不占用槽位。账号、目录和直链等控制请求单独处理。
+
+- 下载时，每文件上限为 `min(download-threads, floor(max-connections / 槽位数))`。`--download-threads` 默认 4，范围 1–32。不限速的网盘到本地下载会在剩余内容任务数（含排队任务）低于初始槽位数时按剩余任务数重新分配。增加额度无需重启下载。小文件或不支持 Range 的服务端可能使用更少连接。
+- 分片上传时，每文件上限为 `min(4, floor(max-connections / 初始槽位数))`。`--download-threads` 只影响下载。
+
+目录同步会在源和目标完整扫描后先检查 `--max-delete`。超出上限时直接返回计划错误，不下载文件做内容比较。允许删除时仍会在删除前复核源树和目标条目。
 
 带宽：未指定 `--bwlimit` 或指定为 0 时不限速；旧配置的 `max_download_rate`/`max_upload_rate` 不用于 pcsclone 传输。计划只有一个内容任务时可使用完整带宽额度，多个内容任务按槽位分配；极低的正值进一步减少内容任务并发，避免整数 B/s 配额合计超过设置值。换算后不足 1 B/s 的正值返回用法错误。
 

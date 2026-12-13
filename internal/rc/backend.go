@@ -296,6 +296,12 @@ func (r *Remote) List(ctx context.Context, p string) ([]Entry, error) {
 		return nil, err
 	}
 	defer r.mu.Unlock()
+	return r.list(ctx, p)
+}
+
+// The caller owns r.mu. A recursive scan can share the initialized read-only
+// list client across independent directories, never across pages of one dir.
+func (r *Remote) list(ctx context.Context, p string) ([]Entry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -304,13 +310,14 @@ func (r *Remote) List(ctx context.Context, p string) ([]Entry, error) {
 		return nil, err
 	}
 	out := make([]Entry, 0, len(fs))
-	seen := map[string]bool{}
+	// FilesDirectoriesListWithContext rejects duplicate paths and IDs across
+	// all pages before returning. Check the backend's path conventions here.
+	parent := path.Clean(p)
 	for _, f := range fs {
 		n := path.Base(f.Path)
-		if path.Dir(f.Path) != path.Clean(p) || n == "." || n == ".." || strings.ContainsAny(n, "/\\") || seen[n] {
-			return nil, fmt.Errorf("invalid or duplicate directory entry in %s", p)
+		if path.Dir(f.Path) != parent || n == "." || n == ".." || strings.ContainsAny(n, "/\\") {
+			return nil, fmt.Errorf("invalid directory entry in %s", p)
 		}
-		seen[n] = true
 		out = append(out, remoteEntry(f))
 	}
 	return out, nil

@@ -235,6 +235,16 @@ func stageFor(ctx context.Context, remote *Remote, source, destination string, e
 	if err := prepareStageDirectory(paths.stageDir); err != nil {
 		return downloadStage{}, err
 	}
+	return loadStage(ctx, remote, source, paths, entry)
+}
+
+// The transfer path has already acquired the download lock and prepared
+// both directories. Do not repeat filesystem setup for every file.
+func loadStage(ctx context.Context, remote *Remote, source string, paths downloadPaths, entry Entry) (stage downloadStage, stageErr error) {
+	defer func() { stageErr = preserveContextError(ctx, stageErr) }()
+	if err := ctx.Err(); err != nil {
+		return downloadStage{}, err
+	}
 	abs := paths.abs
 	s := downloadStage{payload: paths.stageBase + ".part", record: paths.stateBase + ".json", info: downloadRecord{Version: 1, Account: remote.UID, Source: source, Destination: abs, ID: entry.ID, Size: entry.Size, Modified: entry.ModTime.UnixNano()}}
 	for _, p := range []string{s.payload, s.record, s.payload + pcsdownload.DownloadSuffix} {

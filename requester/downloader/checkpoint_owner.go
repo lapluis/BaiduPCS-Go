@@ -80,6 +80,12 @@ func openCheckpointState(path string, format InstanceStateStorageFormat) (*Insta
 	return state, nil
 }
 
+func (is *InstanceState) verifyCheckpoint() error {
+	is.mu.Lock()
+	defer is.mu.Unlock()
+	return is.verifyCheckpointLocked()
+}
+
 func (is *InstanceState) verifyCheckpointLocked() error {
 	if is.initErr != nil {
 		return is.initErr

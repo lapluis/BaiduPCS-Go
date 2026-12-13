@@ -19,6 +19,7 @@ import (
 const (
 	// DefaultBufSize 默认的bufSize
 	DefaultBufSize = int(1 * converter.MB)
+	uploadReadSize = 512 << 10
 )
 
 const (
@@ -325,7 +326,7 @@ func (lfc *LocalFileChecksum) CalculateChunkedSumWithContext(ctx context.Context
 	// 初始化结果存储, 各 worker 按自己的块索引写入, 无需加锁
 	blocks := make([]string, chunkCount)
 
-	// worker 数: 不超过逻辑核数, 不超过分块数, 上限 16 (控制 4MB×N 的缓冲区内存)
+	// 缓存已有整文件 MD5 时只需计算分块，最多使用 16 个独立的读取缓冲区。
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 16 {
 		workers = 16
@@ -344,7 +345,7 @@ func (lfc *LocalFileChecksum) CalculateChunkedSumWithContext(ctx context.Context
 		go func(workerId int) {
 			defer wg.Done()
 
-			buffer := make([]byte, 4*converter.MB) // 每个 worker 独享缓冲区, 不可共享
+			buffer := make([]byte, min(uploadReadSize, chunkSize, fileSize))
 			chunkMD5 := md5.New()
 
 			for i := workerId; i < chunkCount; i += workers {

@@ -2,7 +2,6 @@ package rc
 
 import (
 	"fmt"
-	"path"
 	"runtime"
 	"sort"
 	"strings"
@@ -53,17 +52,10 @@ func localPathsOverlap(a, b string) (bool, error) {
 // Check selected names and necessary parents against all existing destination
 // names, including excluded entries, before any writes. Sort by the same OS
 // ordinal comparison instead of grouping by Unicode lowercase strings.
-func validateSelectedLocalPaths(source, destination map[string]Entry, o Options) error {
-	selected := map[string]bool{}
-	for name, entry := range source {
-		if entry.IsDir {
-			if !o.CreateEmptyDirs || !o.Filter.MatchDirectory(name) {
-				continue
-			}
-		} else if !o.Filter.Match(name) {
-			continue
-		}
-		for p := name; p != "."; p = path.Dir(p) {
+func validateSelectedLocalPaths(paths []string, destination inventory) error {
+	selected := make(map[string]bool, len(paths))
+	for _, name := range paths {
+		for p := name; p != "" && !selected[p]; p = snapshotParent(p) {
 			selected[p] = true
 		}
 	}
@@ -78,25 +70,25 @@ func validateSelectedLocalPaths(source, destination map[string]Entry, o Options)
 	if err := compareStringOrdinalProc.Find(); err != nil {
 		return err
 	}
-	all := make(map[string]bool, len(selected)+len(destination))
+	// Include unselected destination names in the same map, so collisions
+	// with protected entries are still detected without a second index.
 	for name := range destination {
-		all[name] = false
-	}
-	for name := range selected {
-		all[name] = true
+		if _, ok := selected[name]; !ok {
+			selected[name] = false
+		}
 	}
 	type caseName struct {
 		name     string
 		units    []uint16
 		selected bool
 	}
-	names := make([]caseName, 0, len(all))
-	for name, selected := range all {
+	names := make([]caseName, 0, len(selected))
+	for name, chosen := range selected {
 		units, err := windows.UTF16FromString(name)
 		if err != nil {
 			return err
 		}
-		names = append(names, caseName{name, units, selected})
+		names = append(names, caseName{name, units, chosen})
 	}
 	var compareErr error
 	sort.Slice(names, func(i, j int) bool {

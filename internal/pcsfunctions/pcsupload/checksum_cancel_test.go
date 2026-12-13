@@ -20,6 +20,11 @@ import (
 )
 
 func TestUploadPreparationCancelsLocalChecksumBeforePublishing(t *testing.T) {
+	t.Run("lookup-pending", func(t *testing.T) { testCancelDuringUploadHash(t, true) })
+	t.Run("lookup-complete", func(t *testing.T) { testCancelDuringUploadHash(t, false) })
+}
+
+func testCancelDuringUploadHash(t *testing.T, pending bool) {
 	source := filepath.Join(t.TempDir(), "file")
 	f, err := os.Create(source)
 	if err != nil {
@@ -36,11 +41,19 @@ func TestUploadPreparationCancelsLocalChecksumBeforePublishing(t *testing.T) {
 	}
 	defer local.Close()
 	var requests atomic.Int32
+	lookup := make(chan struct{})
 	client := requester.NewHTTPClient()
 	client.Client.Transport = uploadRoundTrip(func(r *http.Request) (*http.Response, error) {
-		requests.Add(1)
+		if requests.Add(1) == 1 {
+			close(lookup)
+		}
 		if r.URL.Path != "/api/list" {
 			t.Error("preparation sent another request after checksum cancellation")
+		}
+		if pending {
+			// Keep the directory lookup pending until the hash reader advances.
+			<-r.Context().Done()
+			return nil, r.Context().Err()
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Request: r, Body: io.NopCloser(strings.NewReader(`{"errno":0,"list":[]}`))}, nil
 	})
@@ -51,6 +64,11 @@ func TestUploadPreparationCancelsLocalChecksumBeforePublishing(t *testing.T) {
 	var result *taskframework.TaskUnitRunResult
 	go func() { next, result = task.rapidUpload(); close(done) }()
 	defer func() { cancel(); <-done }()
+	select {
+	case <-lookup:
+	case <-ctx.Done():
+		t.Fatal("directory lookup did not start")
+	}
 	for {
 		pos, err := local.GetFile().Seek(0, io.SeekCurrent)
 		if err != nil {
@@ -69,7 +87,10 @@ func TestUploadPreparationCancelsLocalChecksumBeforePublishing(t *testing.T) {
 	}
 	cancel()
 	<-done
-	if next || result == nil || result.Succeed || result.NeedRetry || !errors.Is(result.Err, context.Canceled) || local.MD5 != nil || local.SliceMD5 != nil || requests.Load() != 1 {
+	if pos, err := local.GetFile().Seek(0, io.SeekCurrent); err != nil || pos != 0 {
+		t.Fatalf("checksum reader did not rewind: pos=%d err=%v", pos, err)
+	}
+	if next || result == nil || result.Succeed || result.NeedRetry || !errors.Is(result.Err, context.Canceled) || local.MD5 != nil || local.SliceMD5 != nil || local.BlocksList != nil || requests.Load() != 1 {
 		t.Fatalf("task ignored checksum cancellation: next=%v result=%+v md5=%x requests=%d", next, result, local.MD5, requests.Load())
 	}
 }

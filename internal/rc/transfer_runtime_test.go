@@ -425,23 +425,39 @@ func TestWorkerProgressAndGracefulCancelIPC(t *testing.T) {
 			if failCheckpoint {
 				cmd.Env = append(cmd.Env, "PCSCLONE_IPC_FAIL_CHECKPOINT=1")
 			}
-			seen := make(chan struct{}, 1)
+			var budget *downloadBudget
+			if kind == "download" {
+				budget = newDownloadBudget(Options{Transfers: 2, DownloadThreads: 4, MaxConnections: 4}, 2)
+				ctx = context.WithValue(ctx, transferSettingsKey{}, workerSettings{Threads: 2, ThreadLimit: 4, budget: budget})
+			}
+			seen := make(chan int64, 2)
 			ctx = context.WithValue(ctx, progressKey{}, func(v transferProgress) {
-				if v.Done == 128 {
+				if v.Done == 128 || v.Done == 256 {
 					select {
-					case seen <- struct{}{}:
+					case seen <- v.Done:
 					default:
 					}
 				}
 			})
 			done := make(chan error, 1)
 			go func() { done <- executeWorkerCommand(ctx, cmd, kind, 7) }()
-			select {
-			case <-seen:
-			case <-time.After(3 * time.Second):
+			waitProgress := func(want int64) {
+				t.Helper()
+				select {
+				case got := <-seen:
+					if got == want {
+						return
+					}
+				case <-time.After(3 * time.Second):
+				}
 				cancel()
 				<-done
-				t.Fatal("numeric progress not received")
+				t.Fatalf("worker did not report progress %d", want)
+			}
+			waitProgress(128)
+			if budget != nil {
+				budget.finish()
+				waitProgress(256) // worker received the new limit over the same pipe as cancel
 			}
 			cancel()
 			select {
@@ -472,6 +488,10 @@ func TestWorkerIPCFixture(t *testing.T) {
 	fmt.Println(`@pcsclone {"Done":128,"Total":1024,"Rate":64}`)
 	s := bufio.NewScanner(os.Stdin)
 	for s.Scan() {
+		if s.Text() == "threads 4" {
+			fmt.Println(`@pcsclone {"Done":256,"Total":1024,"Rate":128}`)
+			continue
+		}
 		if strings.TrimSpace(s.Text()) == "cancel" {
 			if os.Getenv("PCSCLONE_IPC_FAIL_CHECKPOINT") == "1" {
 				fmt.Println(`@pcsclone {"CheckpointFailed":true}`)
