@@ -248,6 +248,7 @@ func BuildPlan(ctx context.Context, src, dst Endpoint, mode string, o Options) (
 		}
 	}
 	var candidates []Action
+	comparisons := 0
 	for _, k := range sortedKeys(sm) {
 		s := sm[k]
 		d, exists := dm[k]
@@ -283,6 +284,8 @@ func BuildPlan(ctx context.Context, src, dst Endpoint, mode string, o Options) (
 			} else if o.Update && d.ModTime.After(s.ModTime) {
 				a.Kind = "skip"
 				a.Reason = "destination-newer"
+			} else {
+				comparisons++
 			}
 		}
 		candidates = append(candidates, a)
@@ -291,17 +294,11 @@ func BuildPlan(ctx context.Context, src, dst Endpoint, mode string, o Options) (
 		return nil, err
 	}
 	// Bounded parallel comparison. No mutations occur until every comparison succeeds.
-	comparisons := 0
-	for _, a := range candidates {
-		if a.Kind == "copy" && a.Destination != nil {
-			comparisons++
-		}
-	}
 	budget := o.MaxConnections
 	if budget < 1 {
 		budget = 16
 	}
-	n := min(max(1, o.Checkers), budget, max(1, comparisons))
+	n := min(max(1, o.Checkers), budget, comparisons)
 	// Every active content worker needs at least one byte/s of integer quota.
 	if !o.SizeOnly && o.BWLimit > 0 && o.BWLimit < int64(n) {
 		n = int(o.BWLimit)
@@ -320,9 +317,6 @@ func BuildPlan(ctx context.Context, src, dst Endpoint, mode string, o Options) (
 					continue
 				}
 				a := &candidates[i]
-				if a.Kind != "copy" || a.Destination == nil {
-					continue
-				}
 				equal, e := same(compareCtx, src, dst, a.Path, *a.Source, *a.Destination, o)
 				if e != nil {
 					mu.Lock()
@@ -340,6 +334,9 @@ dispatchComparisons:
 		if ctx.Err() != nil {
 			break
 		}
+		if candidates[i].Kind != "copy" || candidates[i].Destination == nil {
+			continue
+		}
 		select {
 		case jobs <- i:
 		case <-ctx.Done():
@@ -354,10 +351,15 @@ dispatchComparisons:
 	if compareErr != nil {
 		return nil, compareErr
 	}
-	p.Actions = append(p.Actions, candidates...)
+	if len(p.Actions) == 0 {
+		p.Actions = candidates
+	} else {
+		p.Actions = append(p.Actions, candidates...)
+	}
 	if mode == "sync" {
 		count := 0
-		for _, k := range sortedKeys(dm) {
+		keys := sortedKeys(dm)
+		for _, k := range keys {
 			d := dm[k]
 			if _, exists := sm[k]; d.IsDir || (exists && (!o.DeleteExcluded || o.Filter.Match(k))) {
 				continue
@@ -368,9 +370,8 @@ dispatchComparisons:
 			p.Actions = append(p.Actions, Action{Kind: "delete", Path: k, Destination: &d})
 			count++
 		}
-		dirs := sortedKeys(dm)
-		sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
-		for _, k := range dirs {
+		sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
+		for _, k := range keys {
 			d := dm[k]
 			if _, exists := sm[k]; d.IsDir && !exists && (o.DeleteExcluded || o.Filter.MatchDirectory(k)) {
 				p.Actions = append(p.Actions, Action{Kind: "rmdir", Path: k, Destination: &d})
@@ -1126,6 +1127,14 @@ func removeEmpty(ctx context.Context, e Endpoint, includeRoot bool, o Options) e
 	return removeEmptyPlanned(ctx, e, includeRoot, o, nil)
 }
 
+// Snapshot paths are slash-separated and use "" for the root.
+func snapshotParent(name string) string {
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		return name[:i]
+	}
+	return ""
+}
+
 func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Options, planned map[string]Entry, removedFiles ...string) (removeErr error) {
 	defer func() { removeErr = preserveContextError(ctx, removeErr) }()
 	var root Entry
@@ -1151,7 +1160,17 @@ func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Opt
 			}
 		}
 	}
-	keys := sortedKeys(m)
+	// Each surviving direct child keeps its parent nonempty. Process children
+	// first and decrement only after a successful or simulated removal.
+	children := make(map[string]int)
+	var keys []string
+	for name, entry := range m {
+		children[snapshotParent(name)]++
+		if entry.IsDir {
+			keys = append(keys, name)
+		}
+	}
+	sort.Strings(keys)
 	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
 	if includeRoot {
 		keys = append(keys, "")
@@ -1160,7 +1179,7 @@ func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Opt
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if k != "" && !m[k].IsDir {
+		if children[k] != 0 {
 			continue
 		}
 		if k != "" && o.Filter.excluded(k) {
@@ -1177,21 +1196,7 @@ func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Opt
 				continue
 			}
 		}
-		empty := true
-		prefix := k + "/"
-		if k == "" {
-			prefix = ""
-		}
-		for child := range m {
-			if child != k && strings.HasPrefix(child, prefix) {
-				empty = false
-				break
-			}
-		}
-		if !empty {
-			continue
-		}
-		empty, err = directoryEmptyAfterRemovals(ctx, e, k, removed)
+		empty, err := directoryEmptyAfterRemovals(ctx, e, k, removed)
 		if err != nil {
 			return err
 		}
@@ -1213,7 +1218,9 @@ func removeEmptyPlanned(ctx context.Context, e Endpoint, includeRoot bool, o Opt
 				return err
 			}
 		}
-		delete(m, k)
+		if k != "" {
+			children[snapshotParent(k)]--
+		}
 		if o.DryRun {
 			removed[k] = true
 		}

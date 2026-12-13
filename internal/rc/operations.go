@@ -316,27 +316,24 @@ func Delete(ctx context.Context, e Endpoint, mode string, o Options) (deleteErr 
 	return nil
 }
 func Listing(ctx context.Context, e Endpoint, recursive bool, depth int, f Filter) ([]Entry, error) {
-	m, err := snapshotDepth(ctx, e, recursive, depth)
+	out := make([]Entry, 0)
+	err := walkListing(ctx, e, recursive, depth, f, func(v Entry) error {
+		out = append(out, v)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Entry, 0, len(m))
-	for _, k := range sortedKeys(m) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		v := m[k]
-		if (v.IsDir && !f.excluded(k)) || (!v.IsDir && f.Match(k)) {
-			out = append(out, v)
-		}
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
-func snapshotDepth(ctx context.Context, e Endpoint, recursive bool, depth int) (map[string]Entry, error) {
-	out := map[string]Entry{}
+
+// Only read-only commands can prune excluded trees. Transfer and deletion
+// plans need a complete snapshot, including entries protected by filters.
+func walkListing(ctx context.Context, e Endpoint, recursive bool, depth int, f Filter, visit func(Entry) error) error {
 	var walk func(string, int) error
 	walk = func(rel string, level int) error {
 		if err := ctx.Err(); err != nil {
@@ -353,11 +350,21 @@ func snapshotDepth(ctx context.Context, e Endpoint, recursive bool, depth int) (
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if v.Name == "." || v.Name == ".." || strings.ContainsAny(v.Name, "/\\") {
+			if v.Name == "" || v.Name == "." || v.Name == ".." || strings.ContainsAny(v.Name, "/\\") {
 				return errors.New("unsafe directory entry")
 			}
-			v.Path = path.Join(rel, v.Name)
-			out[v.Path] = v
+			v.Path = v.Name
+			if rel != "" {
+				v.Path = rel + "/" + v.Name
+			}
+			// Include and files-from rules can match a descendant even if
+			// its parent is not selected.
+			if (v.IsDir && f.excluded(v.Path)) || (!v.IsDir && !f.Match(v.Path)) {
+				continue
+			}
+			if err := visit(v); err != nil {
+				return err
+			}
 			if v.IsDir && recursive && (depth < 0 || level < depth) {
 				if err = walk(v.Path, level+1); err != nil {
 					return err
@@ -366,6 +373,5 @@ func snapshotDepth(ctx context.Context, e Endpoint, recursive bool, depth int) (
 		}
 		return ctx.Err()
 	}
-	err := walk("", 1)
-	return out, err
+	return walk("", 1)
 }

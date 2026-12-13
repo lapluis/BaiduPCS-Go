@@ -430,7 +430,7 @@ func runList(c *commandContext, mode string) error {
 	if err != nil {
 		return operationError(err)
 	}
-	filtered := make([]rc.Entry, 0, len(items))
+	filtered := items[:0]
 	for _, entry := range items {
 		if mode == "lsd" {
 			if !entry.IsDir || !f.MatchDirectory(entry.Path) {
@@ -475,11 +475,7 @@ func runSize(c *commandContext) error {
 	if err != nil {
 		return operationError(err)
 	}
-	items, err := rc.Listing(c.ctx, endpoint, true, -1, f)
-	if err != nil {
-		return operationError(err)
-	}
-	count, bytes, err := rc.InventorySize(items)
+	count, bytes, err := rc.DirectorySize(c.ctx, endpoint, -1, f)
 	if err != nil {
 		return operationError(err)
 	}

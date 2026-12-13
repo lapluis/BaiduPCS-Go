@@ -578,12 +578,18 @@ func runCommand(ctx context.Context, cmd string, p parsed, r *Resolver, out io.W
 		return json.NewEncoder(out).Encode(map[string]int64{"total": total, "used": used, "free": total - used})
 	case "delete", "deletefile", "purge", "rmdir", "rmdirs":
 		return Delete(ctx, src, cmd, p.Options)
-	case "lsf", "lsjson", "lsd", "size", "tree":
-		items, err := Listing(ctx, src, p.Recursive || cmd == "size" || cmd == "tree", p.Depth, p.Filter)
+	case "size":
+		count, size, err := DirectorySize(ctx, src, p.Depth, p.Filter)
 		if err != nil {
 			return err
 		}
-		filtered := make([]Entry, 0, len(items))
+		return json.NewEncoder(out).Encode(map[string]int64{"count": count, "bytes": size})
+	case "lsf", "lsjson", "lsd", "tree":
+		items, err := Listing(ctx, src, p.Recursive || cmd == "tree", p.Depth, p.Filter)
+		if err != nil {
+			return err
+		}
+		filtered := items[:0]
 		for _, e := range items {
 			if cmd == "lsd" && (!e.IsDir || !p.Filter.MatchDirectory(e.Path)) {
 				continue
@@ -595,13 +601,6 @@ func runCommand(ctx context.Context, cmd string, p parsed, r *Resolver, out io.W
 		}
 		if cmd == "lsjson" {
 			return json.NewEncoder(out).Encode(filtered)
-		}
-		if cmd == "size" {
-			count, size, err := InventorySize(items)
-			if err != nil {
-				return err
-			}
-			return json.NewEncoder(out).Encode(map[string]int64{"count": count, "bytes": size})
 		}
 		for _, e := range filtered {
 			n := e.Path

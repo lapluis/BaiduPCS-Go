@@ -216,6 +216,9 @@ func (f Filter) excluded(p string) bool {
 }
 
 func (f Filter) excludedPath(p string, directory bool) bool {
+	if len(f.Exclude) == 0 {
+		return false
+	}
 	for current := p; current != "." && current != "/"; current = path.Dir(current) {
 		for _, r := range f.Exclude {
 			if r.MatchString(current) || ((directory || current != p) && r.MatchString(current+"/")) {
