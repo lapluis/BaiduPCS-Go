@@ -66,7 +66,7 @@ jobs:
           if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
             PCS_VERSION="$REF_NAME"
           else
-            PCS_VERSION="pcsclone-v0.1.0-dev+${SHORT_SHA%"${SHORT_SHA#???????}"}"
+            PCS_VERSION="pcsclone-v0.1.1-dev+${SHORT_SHA%"${SHORT_SHA#???????}"}"
           fi
           export CGO_ENABLED=0
           go build -o "output/pcsclone_${GOOS}_${GOARCH}${PCS_SUFFIX}" -trimpath -ldflags "$LD_FLAGS -X main.Version=$PCS_VERSION" ./cmd/pcsclone

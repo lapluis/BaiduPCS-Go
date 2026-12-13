@@ -70,7 +70,7 @@ printf 'fixture artifact\n' > "$output"
 						"PR_PROMPT=fixture PR notice",
 						"LD_FLAGS=-w",
 						"REF_TYPE="+refType,
-						"REF_NAME=pcsclone-v0.1.0",
+						"REF_NAME=pcsclone-v0.1.1",
 						"SHORT_SHA=1234567890abcdef",
 					)
 					output, err := cmd.CombinedOutput()
@@ -90,9 +90,9 @@ printf 'fixture artifact\n' > "$output"
 					if err != nil {
 						t.Fatal(err)
 					}
-					wantVersion := "pcsclone-v0.1.0-dev+1234567"
+					wantVersion := "pcsclone-v0.1.1-dev+1234567"
 					if refType == "tag" {
-						wantVersion = "pcsclone-v0.1.0"
+						wantVersion = "pcsclone-v0.1.1"
 					}
 					wantLDFlags := "-w -X main.Version=" + wantVersion
 					got := strings.Split(strings.TrimSuffix(string(args), "\n"), "\n")

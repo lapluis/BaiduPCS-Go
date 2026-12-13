@@ -21,7 +21,7 @@
 脚本从 `.go-version` 选择发布工具链（当前为 Go 1.27.4），通过 Go 自动工具链机制下载并校验，关闭 CGO，退出时恢复调用者的环境变量和工作目录。系统 Go 安装不被替换。构建使用 `-w` 去除 DWARF 调试信息，保留 Go 符号以供 `govulncheck -mode binary` 检查实际链接的函数；使用 `-s` 剥离符号后，扫描器可能退回模块级匹配，报告未链接进程序的函数漏洞。该扫描仍不等于证明整个程序没有安全问题。指定版本字符串或输出路径：
 
 ```powershell
-& .\scripts\build-pcsclone.ps1 -Version 'pcsclone-v0.1.0' -Output 'build/pcsclone.exe'
+& .\scripts\build-pcsclone.ps1 -Version 'pcsclone-v0.1.1' -Output 'build/pcsclone.exe'
 ```
 
 手动构建（包括其他 Shell）时，使用 `.go-version` 对应的已修补工具链。`go.mod` 的 Go 1.23 是源码兼容性下限，不表示旧标准库仍有安全更新；发布版本应另行核对 [Go 安全公告](https://go.dev/security/) 和 [govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) 结果。

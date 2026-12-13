@@ -1,6 +1,6 @@
 param(
     [string]$Output = 'build/pcsclone.exe',
-    [string]$Version = 'pcsclone-v0.1.0'
+    [string]$Version = 'pcsclone-v0.1.1'
 )
 
 Set-StrictMode -Version Latest
