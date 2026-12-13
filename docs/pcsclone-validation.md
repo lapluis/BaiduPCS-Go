@@ -10,7 +10,7 @@
 
 | 维度 | 当前状态 | 关键结果与说明 |
 | --- | --- | --- |
-| 发布工具链与漏洞基线 | 已通过 | 固定于 `.go-version`（Go 1.27.4，修复 GO-2026-6859）；`govulncheck` 源码与保留符号二进制扫描均为 0 个可达漏洞（依赖版本层未调用提示持续保留审查） |
+| 发布工具链与漏洞基线 | 已通过 | `.go-version` 固定为 [Go 1.27.5](https://go.dev/doc/devel/release#go1.27.5)。Windows amd64 上用 `govulncheck v1.9.0` 扫描 `./cmd/pcsclone` 源码与保留符号的二进制，均未发现可达漏洞。扫描另列出 1 项导入包级和 63 项模块级未调用提示。 |
 | 全仓构建、静态检查与竞态测试 | 已通过 | `go build ./...`、`go vet ./...`、`git diff --check`、Windows Go 1.27.4 原生 `go test -race`、Go 1.23 Windows 386 兼容测试及本地回归脚本 `scripts/test-pcsclone-local.ps1` 均通过 |
 | 单账号实盘核心功能（`/Temp`） | 已通过 | 2026-11-20 实测 `about`、`mkdir`、`copy` 上传/过滤、`ls`/`lsf`/`lsd`/`lsjson`、`stat --hash`、`size`、`copyto` 下载校验、`check`、`sync`、`move`、`deletefile`、`purge`、`baidu link`/`search`/`share create|list|cancel`/`offline list`/`recycle list` |
 | 大文件并发下载与慢尾重连 | 已通过 | 2026-11-15 至 16 日完成 9 轮 4 × 1 GiB 实盘并发下载；前 8 轮自然下载 58.05–79.90 秒（均速约 60.1 MiB/s），第 9 轮受控限速触发 1 次自动断点重连并恢复至 25.5–38.7 MiB/s；36 份副本 SHA256 全部一致 |

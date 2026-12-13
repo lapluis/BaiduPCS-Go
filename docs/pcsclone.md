@@ -18,7 +18,7 @@
 & .\build\pcsclone.exe help
 ```
 
-脚本从 `.go-version` 选择发布工具链（当前为 Go 1.27.4），通过 Go 自动工具链机制下载并校验，关闭 CGO，退出时恢复调用者的环境变量和工作目录。系统 Go 安装不被替换。构建使用 `-w` 去除 DWARF 调试信息，保留 Go 符号以供 `govulncheck -mode binary` 检查实际链接的函数；使用 `-s` 剥离符号后，扫描器可能退回模块级匹配，报告未链接进程序的函数漏洞。该扫描仍不等于证明整个程序没有安全问题。指定版本字符串或输出路径：
+脚本从 `.go-version` 选择发布工具链（当前为 Go 1.27.5），通过 Go 自动工具链机制下载并校验，关闭 CGO，退出时恢复调用者的环境变量和工作目录。系统 Go 安装不被替换。构建使用 `-w` 去除 DWARF 调试信息，保留 Go 符号以供 `govulncheck -mode binary` 检查实际链接的函数；使用 `-s` 剥离符号后，扫描器可能退回模块级匹配，报告未链接进程序的函数漏洞。该扫描仍不等于证明整个程序没有安全问题。指定版本字符串或输出路径：
 
 ```powershell
 & .\scripts\build-pcsclone.ps1 -Version 'pcsclone-v0.1.1' -Output 'build/pcsclone.exe'
@@ -28,7 +28,7 @@
 
 源码中保留旧的 `BaiduPCS-Go` 入口以兼容回归测试，但 CI 与发布流程只构建并发布独立的 `pcsclone_<os>_<arch>` 产物。`pcsclone.exe` 不需要旁边的 `BaiduPCS-Go.exe`：传输 worker 通过 `os.Executable()` 重新执行自身。
 
-CI 先在 Windows 上用 `go.mod` 的 Go 1.23 运行全仓兼容性测试，再用 `.go-version`（Go 1.27.4）构建六个 64 位发布目标（Linux `amd64`/`arm64`、Windows `amd64`/`arm64`、macOS `amd64`/`arm64`），保留 Go 符号并在通过 `govulncheck -mode binary` 扫描后上传产物（PR 不上传）。推送 `pcsclone-v*` tag 时会自动聚合六个平台产物与 `SHA256SUMS.txt` 发布 GitHub Release。[Go 1.27 的 macOS 产物要求 macOS 13 或更高版本](https://go.dev/doc/go1.27#darwin)。
+CI 先在 Windows 上用 `go.mod` 的 Go 1.23 运行全仓兼容性测试，再用 `.go-version`（Go 1.27.5）构建六个 64 位发布目标（Linux `amd64`/`arm64`、Windows `amd64`/`arm64`、macOS `amd64`/`arm64`），保留 Go 符号并在通过 `govulncheck -mode binary` 扫描后上传产物（PR 不上传）。推送 `pcsclone-v*` tag 时会自动聚合六个平台产物与 `SHA256SUMS.txt` 发布 GitHub Release。[Go 1.27 的 macOS 产物要求 macOS 13 或更高版本](https://go.dev/doc/go1.27#darwin)。
 
 ## 2. 配置目录
 
