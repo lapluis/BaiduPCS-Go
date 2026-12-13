@@ -64,6 +64,13 @@ func TestWorkflowReleasePolicy(t *testing.T) {
 	if !strings.Contains(workflowStep(t, workflow, "Upload artifact"), "if: ${{ success() && !github.head_ref }}") {
 		t.Error("upload must require success and exclude PRs")
 	}
+	// The publish job only downloads artifacts and has no local Git checkout.
+	publish := workflowStep(t, workflow, "Create GitHub Release")
+	for _, required := range []string{`gh release create "$GITHUB_REF_NAME"`, `--repo "$GITHUB_REPOSITORY"`, "--verify-tag"} {
+		if !strings.Contains(publish, required) {
+			t.Errorf("release must target the existing tag in the workflow repository: missing %q", required)
+		}
+	}
 	build := strings.Index(workflow, "      - name: Build pcsclone binary\n")
 	scan := strings.Index(workflow, "      - name: Verify release artifacts\n")
 	upload := strings.Index(workflow, "      - name: Upload artifact\n")
