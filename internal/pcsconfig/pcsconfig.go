@@ -178,7 +178,19 @@ func (c *PCSConfig) init() (err error) {
 func (c *PCSConfig) loadConfigFromFileLocked() (err error) {
 	// Reopen each time: another instance may have atomically replaced the
 	// pathname. Keeping a Windows handle open would also prevent replacement.
-	c.configFile, err = os.OpenFile(c.configFilePath, os.O_RDWR, 0600)
+	path := c.configFilePath
+	if runtime.GOOS == "windows" {
+		// Use the same physical target as Save even when Windows would
+		// collapse a link followed by ".." before opening the file.
+		path, err = ResolveConfigDestination(path)
+		if err != nil {
+			if os.IsPermission(err) {
+				return ErrConfigFileNoPermission
+			}
+			return err
+		}
+	}
+	c.configFile, err = os.OpenFile(path, os.O_RDWR, 0600)
 	if os.IsNotExist(err) {
 		return c.saveLocked()
 	}

@@ -11,7 +11,7 @@ func TestConfigSaveCreatesPhysicalLinkTargetParents(t *testing.T) {
 	for _, shape := range []string{"absolute", "relative", "linked-parent", "internal-link"} {
 		for _, initialize := range []bool{false, true} {
 			t.Run(shape+map[bool]string{false: "/data", true: "/initialize"}[initialize], func(t *testing.T) {
-				root := t.TempDir()
+				root := configFixtureRoot(t)
 				base := filepath.Join(root, "location", "nested")
 				if err := os.MkdirAll(base, 0700); err != nil {
 					t.Fatal(err)
@@ -44,7 +44,7 @@ func TestConfigSaveCreatesPhysicalLinkTargetParents(t *testing.T) {
 						t.Skipf("symbolic links unavailable: %v", err)
 					}
 					// Keep .. after the directory link; filepath.Join would clean it.
-					target = "redirect/../future/deep/actual.json"
+					target = filepath.FromSlash("redirect/../future/deep/actual.json")
 				}
 				if err := os.Symlink(target, config); err != nil {
 					t.Skipf("symbolic links unavailable: %v", err)

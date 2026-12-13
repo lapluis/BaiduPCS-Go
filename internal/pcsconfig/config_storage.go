@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 type configTempFile interface {
@@ -93,11 +95,52 @@ func saveConfigData(path string, data []byte) error {
 // following existing symbolic links even when their targets or parents are
 // missing. It does not create directories or files.
 func ResolveConfigDestination(path string) (string, error) {
+	path, err := resolveConfigTraversal(path)
+	if err != nil {
+		return "", err
+	}
 	resolved, err := configDestination(path)
 	if err == nil || !os.IsNotExist(err) {
 		return resolved, err
 	}
 	return futureConfigDestination(path, 0)
+}
+
+// Windows Lstat can collapse junction\.. before following the junction and
+// find an unrelated file. Resolve through the last parent traversal first,
+// leaving the potentially missing suffix and any final file link intact.
+func resolveConfigTraversal(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		return path, nil
+	}
+	const traversal = "/../"
+	for start := 0; start < len(path); {
+		i := strings.Index(filepath.ToSlash(path[start:]), traversal)
+		if i < 0 {
+			break
+		}
+		end := start + i + len(traversal) - 1
+		dir, _ := configPathParts(path[:end])
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+		// Go 1.23 reports Windows junctions as irregular files, so
+		// EvalSymlinks alone does not follow them.
+		if info.Mode()&os.ModeIrregular != 0 && !info.IsDir() {
+			dir, err = os.Readlink(dir)
+			if err != nil {
+				return "", err
+			}
+		}
+		parent, err := filepath.EvalSymlinks(dir + string(filepath.Separator) + "..")
+		if err != nil {
+			return "", err
+		}
+		path = parent + path[end:]
+		start = len(parent)
+	}
+	return path, nil
 }
 
 func futureConfigDestination(path string, links int) (string, error) {
@@ -166,8 +209,11 @@ func configDestination(path string) (string, error) {
 
 func configLinkTarget(path string) (string, error) {
 	target, err := os.Readlink(path)
-	if err != nil || filepath.IsAbs(target) {
-		return target, err
+	if err != nil {
+		return "", err
+	}
+	if filepath.IsAbs(target) {
+		return resolveConfigTraversal(target)
 	}
 	// Resolve the directory before cleaning a relative target containing ..:
 	// its physical parent can differ from the logical invocation pathname.
@@ -179,12 +225,12 @@ func configLinkTarget(path string) (string, error) {
 	// Keep the target's internal components intact until EvalSymlinks has
 	// interpreted them: sub/.. need not refer to parent when sub is a link.
 	if len(target) > 0 && os.IsPathSeparator(target[0]) {
-		return filepath.VolumeName(parent) + target, nil
+		return resolveConfigTraversal(filepath.VolumeName(parent) + target)
 	}
 	if !os.IsPathSeparator(parent[len(parent)-1]) {
 		parent += string(filepath.Separator)
 	}
-	return parent + target, nil
+	return resolveConfigTraversal(parent + target)
 }
 
 // filepath.Dir cleans .. before symbolic links can be resolved. Split keeps

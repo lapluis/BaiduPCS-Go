@@ -20,6 +20,11 @@ func TestPowerShellBuildPinsToolchainAndRestoresEnvironment(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(root, "scripts"), 0700); err != nil {
 				t.Fatal(err)
 			}
+			// PowerShell expands the 8.3 alias in the Windows runner's TEMP.
+			root, err := filepath.EvalSymlinks(root)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, name := range []string{".go-version", "scripts/build-pcsclone.ps1"} {
 				data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(name)))
 				if err != nil {

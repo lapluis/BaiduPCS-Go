@@ -8,10 +8,20 @@ import (
 	"testing"
 )
 
+// Compare physical paths even if TEMP contains a Windows 8.3 alias.
+func configFixtureRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
 func TestConfigSaveRelativeLinkUsesPhysicalParent(t *testing.T) {
 	for _, exists := range []bool{false, true} {
 		t.Run(fmt.Sprint(exists), func(t *testing.T) {
-			root := t.TempDir()
+			root := configFixtureRoot(t)
 			physicalParent := filepath.Join(root, "physical")
 			physicalDir := filepath.Join(physicalParent, "nested")
 			if err := os.MkdirAll(physicalDir, 0700); err != nil {
@@ -57,7 +67,7 @@ func TestConfigSaveRelativeLinkUsesPhysicalParent(t *testing.T) {
 }
 
 func TestConfigRelativeTargetKeepsIntermediateLinkTraversal(t *testing.T) {
-	root := t.TempDir()
+	root := configFixtureRoot(t)
 	base, elsewhere := filepath.Join(root, "base"), filepath.Join(root, "elsewhere")
 	for _, dir := range []string{base, filepath.Join(elsewhere, "deep")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
